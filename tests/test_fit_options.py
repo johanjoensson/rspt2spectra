@@ -44,6 +44,8 @@ def test_defaults_are_what_a_bare_solver_line_gives():
         (["u_densify", "inf"], {"u_densify": math.inf}),
         (["hyb_tol", "1d-2"], {"hyb_tol": 1e-2}),
         (["hyb_tol", "0"], {"hyb_tol": 0.0}),
+        (["ed_basis", "fit"], {"ed_basis": "fit"}),
+        (["ed_basis", "Separate"], {"ed_basis": "separate"}),
     ],
 )
 def test_tokens_set_the_option_they_name(tokens, expected):
@@ -80,6 +82,7 @@ def test_a_valued_token_without_a_value_is_an_error(tokens):
         ["hyb_tol", "-0.1"],
         ["hyb_tol", "1"],
         ["hyb_tol", "nan"],
+        ["ed_basis", "spherical"],
     ],
 )
 def test_values_out_of_range_are_errors(tokens):

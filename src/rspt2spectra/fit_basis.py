@@ -19,6 +19,15 @@ from .block_structure import (
     _relative,
     relative_couplings,
 )
+from .frames import (
+    _POLISH_WINDOW,
+    FrameModel,
+    alternate,
+    candidate_frames,
+    capped_partition,
+    minimax_polish,
+    rotation_distance,
+)
 from .utils import _rotate_u4, count_u_terms
 
 
@@ -175,23 +184,6 @@ def _zyz_shell_rotation(l, theta, tied=False):
     return np.kron(Ds, Do)
 
 
-def _so3_start_angles():
-    """Deterministic starting ZYZ Euler angle triples; the identity comes first."""
-    quarter, half = np.pi / 4, np.pi / 2
-    return [
-        np.zeros(3),
-        np.array([0.0, half, 0.0]),
-        np.array([half, half, 0.0]),
-        np.array([0.0, 0.0, half]),
-        np.array([0.0, 0.0, quarter]),
-        np.array([0.0, quarter, 0.0]),
-        np.array([quarter, quarter, quarter]),
-        np.array([0.6, 0.8, -0.5]),
-    ]
-
-
-_AXIS_SEED = 20261112
-_AXIS_N_SAMPLES = 600
 _AXIS_N_REFINE = 6
 
 
@@ -417,25 +409,6 @@ def _frame_better(cand, best, tol):
     return False
 
 
-def _frame_starts(n_par):
-    """Deterministic ZYZ Euler angle frames to start from: identity, structured ones, and a seeded cloud.
-
-    A fixed seed makes every rank and every DMFT iteration scan the same cloud, so the choice only
-    changes when the data does.
-    """
-    rng = np.random.default_rng(_AXIS_SEED)
-    starts = [np.zeros(n_par)]
-    starts += [
-        np.concatenate([a, np.zeros(n_par - 3)]) for a in _so3_start_angles()[1:]
-    ]
-    for _ in range(_AXIS_N_SAMPLES):
-        # uniform on the rotation group: alpha and gamma uniform, cos(beta) uniform
-        sample = rng.uniform(-np.pi, np.pi, n_par)
-        sample[1::3] = np.arccos(rng.uniform(-1.0, 1.0, n_par // 3))
-        starts.append(sample)
-    return starts
-
-
 def _zyz_weight_minimising_frame(l, mats_sph, W, starts, tied=False, improvement=1e-9):
     """Find the ZYZ Euler-angle frame minimising ``_off_diagonal_weight(mats_sph, D(theta) @ W)``.
 
@@ -514,20 +487,27 @@ def _zyz_weight_minimising_frame(l, mats_sph, W, starts, tied=False, improvement
     return _canonical_zyz_angles(best_theta)
 
 
-def _partition_frames(l, W, tied, g_sub, mat_sph, tol, mat_spread, starts, anchors=()):
+def _partition_frames(
+    l, W, tied, g_sub, mat_sph, tol, mat_spread, starts, anchors=(), hyb_full=None
+):
     """Frames that give the finest block partition at ``tol`` or smallest sub-block splitting thresholds.
 
-    Uses a vectorized batch scan on a peak-frequency subset to select the most promising starting
-    frames, then refines the single-linkage threshold ``_block_threshold(c, target)`` with Nelder--Mead.
-    Retains the best refined frames both when they cross ``tol`` and when they improve the sub-block
-    splitting threshold above ``tol``.
+    ``starts`` are the symmetry frames of the shape (:func:`rspt2spectra.frames.candidate_frames`).
+    A vectorized scan on a peak-frequency subset ranks them; the best ones are then refined for the
+    partition into blocks of at most ``target`` orbitals by least squares on the couplings between
+    the blocks (:func:`rspt2spectra.frames.alternate`).  Retains the best refined frames both when
+    they cross ``tol`` and when they improve the sub-block splitting threshold above ``tol``.
+
+    ``hyb_full`` (the whole fit window) is what a refined frame is judged on: the couplings between
+    blocks can peak at a frequency the subsample ``g_sub`` misses, so those frequencies are added to
+    the refinement and the frame is polished again (an exchange step).
     """
 
     def coupling(theta):
         q_sph = _zyz_shell_rotation(l, theta, tied=tied) @ W
         return _coupling_matrix(q_sph, g_sub, mat_sph, tol, mat_spread=mat_spread)
 
-    # Fast vectorized pre-screening of the random cloud on up to 12 peak frequencies of g_sub
+    # Fast vectorized pre-screening of the symmetry frames on up to 12 peak frequencies of g_sub
     starts_arr = np.asarray(starts, dtype=float)
     n_par = starts_arr.shape[1]
     d_orb = 2 * l + 1
@@ -563,6 +543,7 @@ def _partition_frames(l, W, tied, g_sub, mat_sph, tol, mat_spread, starts, ancho
         )
 
     fast_scores = []
+    fast_c = []
     for idx_s in range(len(starts_arr)):
         c_g = _relative(max_G_b[idx_s], float(g_scales[idx_s]), tol)
         if mat_sph is not None:
@@ -572,6 +553,7 @@ def _partition_frames(l, W, tied, g_sub, mat_sph, tol, mat_spread, starts, ancho
         else:
             c_s = c_g
         c_s = np.maximum(c_s, c_s.T)
+        fast_c.append(c_s)
         key, _ = _quality(c_s, tol)
         fast_scores.append((key, _block_threshold(c_s, max(key[0] - 1, 1))))
 
@@ -590,24 +572,83 @@ def _partition_frames(l, W, tied, g_sub, mat_sph, tol, mat_spread, starts, ancho
     if largest <= 1:
         return frames
 
+    # Least squares on the couplings between the blocks of a partition, each matrix in the units the
+    # partition is judged in (the scales of the best frame; they hardly move with the frame).
+    # (on the peak frequencies of the scan: the partition is decided where the couplings are largest)
+    full = g_sub if hyb_full is None else hyb_full
+    G_best = _rotate_set(full, _zyz_shell_rotation(l, best, tied=tied) @ W)
+    g_scale = max(_g_scale(G_best), 1e-300)
+    h_scale = (
+        max(mat_spread, _min_broadening(G_best), 1e-300)
+        if mat_sph is not None
+        else None
+    )
+
+    def make_model(freq_mats):
+        mats = list(freq_mats)
+        scales = [g_scale] * len(mats)
+        if mat_sph is not None:
+            mats.append(mat_sph)
+            scales.append(h_scale)
+        return FrameModel(l, W, tied, n_par, np.array(mats), np.array(scales))
+
+    # Least squares on the peak frequencies of the scan; the polish and the exchange step judge the
+    # frame on the subsample and on the whole window.
+    model = make_model(g_fast)
+
+    def coupling_full(theta):
+        q_sph = _zyz_shell_rotation(l, theta, tied=tied) @ W
+        return _coupling_matrix(q_sph, full, mat_sph, tol, mat_spread=mat_spread)
+
+    def exchange(x, target, rounds=3):
+        """Add the full-window frequencies where the couplings between blocks peak; polish again."""
+
+        def score_full(theta):
+            return _block_threshold(coupling_full(theta), target)
+
+        best_x, best_s = x, score_full(x)
+        extra = np.zeros(0, dtype=int)
+        for _ in range(rounds):
+            if not tol < best_s < _POLISH_WINDOW * tol or hyb_full is None:
+                break
+            labels = capped_partition(coupling_full(best_x), target)
+            between = labels[:, None] != labels[None, :]
+            G = np.abs(_rotate_set(full, _zyz_shell_rotation(l, best_x, tied=tied) @ W))
+            peaks = np.unique(np.argmax(G[:, between], axis=0))
+            new = np.setdiff1d(peaks, extra)
+            if len(new) == 0:
+                break
+            extra = np.union1d(extra, new)
+            y = minimax_polish(
+                make_model(np.concatenate([g_sub, full[extra]])),
+                best_x,
+                labels,
+                score_full,
+            )
+            s_y = score_full(y)
+            if s_y < best_s:
+                best_x, best_s = y, s_y
+        return best_x, best_s
+
     targets = [
         largest - step for step in range(1, min(largest, 5)) if largest - step >= 1
     ]
     for target in targets:
-        best_target_fun = _block_threshold(coupling(best), target)
+
+        def score(theta, tgt=target):
+            return _block_threshold(coupling(theta), tgt)
+
+        best_target_fun = _block_threshold(coupling_full(best), target)
         best_target_x = None
-        seeds = [best] + [candidate_starts[i] for i in order[:_PARTITION_N_REFINE]]
-        for p in seeds:
-            res = minimize(
-                lambda t, tgt=target: _block_threshold(coupling(t), tgt),
-                p,
-                method="Nelder-Mead",
-                options={"xatol": 1e-4, "fatol": 1e-9, "maxiter": _PARTITION_MAXITER},
-            )
-            if res.fun < best_target_fun - 1e-6:
-                best_target_fun = float(res.fun)
-                best_target_x = _canonical_zyz_angles(res.x)
-            if res.fun <= tol:
+        for p, labels in _partition_seeds(
+            starts_arr, fast_c, [best] + list(anchors), coupling, target
+        ):
+            x = alternate(model, coupling, p, labels, score, tol=tol)
+            x, fun = exchange(x, target)
+            if fun < best_target_fun - 1e-6:
+                best_target_fun = float(fun)
+                best_target_x = _canonical_zyz_angles(x)
+            if fun <= tol:
                 break
         if best_target_x is not None:
             frames.append(best_target_x)
@@ -620,8 +661,54 @@ def _partition_frames(l, W, tied, g_sub, mat_sph, tol, mat_spread, starts, ancho
     return frames
 
 
-_PARTITION_N_REFINE = 8  # 3 missed the partition frame for 2 of 12 start clouds on the two-plus-three test problem; 8 for none
-_PARTITION_MAXITER = 400
+def _partition_seeds(starts, fast_c, extra, coupling, target):
+    """``[(frame, labels)]`` to refine for blocks of at most ``target`` orbitals (the script's seeding).
+
+    Every start frame proposes the partition its couplings give at that size; the partitions are
+    ranked by the largest coupling they leave between blocks in their best frame, and the best one
+    or two distinct frames of each of the leading partitions are refined.  What matters is finding
+    the right partition: the refinement then converges from far (0.4 rad) away.
+    """
+    groups = {}
+    # Blocks of at most ``target`` orbitals also come from a finer cut (3 + 2 meets a cap of 4 that
+    # 4 + 1 cannot reach): propose the partitions of the next smaller cap too.
+    caps = [k for k in (target, target - 1) if k >= 1]
+
+    def add(theta, c):
+        for cap in caps:
+            labels = capped_partition(c, cap)
+            between = c[labels[:, None] != labels[None, :]]
+            r0 = float(between.max()) if between.size else 0.0
+            key = tuple(
+                sorted(tuple(np.flatnonzero(labels == b)) for b in np.unique(labels))
+            )
+            groups.setdefault(key, []).append((r0, theta, labels))
+
+    for theta in extra:
+        add(np.asarray(theta, dtype=float), coupling(theta))
+    for theta, c in zip(starts, fast_c):
+        add(theta, c)
+    seeds = []
+    ranked = sorted(groups.values(), key=lambda g: min(t[0] for t in g))
+    for g in ranked[:_PARTITION_N_GROUPS]:
+        g.sort(key=lambda t: t[0])
+        used = []
+        for _r0, theta, labels in g:
+            if all(rotation_distance(theta, u) > 0.3 for u in used):
+                used.append(theta)
+                seeds.append((theta, labels))
+            if len(used) >= _PARTITION_FRAMES_PER_GROUP:
+                break
+    return seeds
+
+
+def _rotate_set(mats, Q):
+    return np.conj(Q.T)[None] @ mats @ Q[None]
+
+
+#: Partitions refined per target block size, and distinct frames (> 0.3 rad apart) per partition.
+_PARTITION_N_GROUPS = 8
+_PARTITION_FRAMES_PER_GROUP = 2
 _JD_MAX_FREQ = 50
 _JD_MAX_SWEEPS = 100
 _JD_SKIP = (
@@ -736,7 +823,9 @@ def _tier1_candidates(
 
     total = _off_diagonal_weight(mats, np.eye(n, dtype=complex))
     mat_spread = None if mat is None else _mat_scale(mat)
-    if total <= 0:
+    # Already diagonal: nothing blocks better -- unless the input orbitals are too dense in U (the
+    # ED basis is then looking for the sparsest shape that keeps as much of the structure as it can).
+    if total <= 0 and count_u_terms(u4) <= budget:
         Q_id = np.eye(n, dtype=complex)
         if details is not None:
             m_id = _basis_metrics(Q_id, mats, 1.0, hyb, mat, tol, mat_spread=mat_spread)
@@ -751,45 +840,66 @@ def _tier1_candidates(
         np.sum(np.abs(mats_sph[:, :half, half:]) ** 2)
     ) > 1e-12 * float(np.sum(np.abs(mats) ** 2))
 
+    # The last entry is the rotation about the local z axis that only relabels (or rephases) the
+    # orbitals of the shape: second axes are searched modulo it (0: every rotation about z is a phase).
     I2 = np.eye(2)
+    full_turn, quarter_turn = 2 * np.pi, np.pi / 2
     shapes = [
-        ("input orbitals", np.conj(S.T), False),
-        ("complex harmonics", np.eye(n, dtype=complex), False),
+        ("input orbitals", np.conj(S.T), False, full_turn),
+        ("complex harmonics", np.eye(n, dtype=complex), False, 0.0),
     ]
     if l >= 1:
         shapes.append(
-            ("real harmonics", np.kron(I2, complex_to_real_harmonics_unitary(l)), False)
+            (
+                "real harmonics",
+                np.kron(I2, complex_to_real_harmonics_unitary(l)),
+                False,
+                quarter_turn,
+            )
         )
     if l == 3:
-        shapes.append(("cubic f harmonics", np.kron(I2, _cubic_f_harmonics()), False))
+        shapes.append(
+            (
+                "cubic f harmonics",
+                np.kron(I2, _cubic_f_harmonics()),
+                False,
+                quarter_turn,
+            )
+        )
     if spin_coupled:
-        shapes.append(("j-j coupled", _coupled_j_basis(l), True))
+        shapes.append(("j-j coupled", _coupled_j_basis(l), True, 0.0))
         if l in (2, 3):
-            shapes.append(("cubic j-j", _cubic_jj_basis(l), True))
+            shapes.append(("cubic j-j", _cubic_jj_basis(l), True, quarter_turn))
     if custom_shapes:
         for item in custom_shapes:
-            if len(item) == 2:
-                shapes.append((item[0], np.asarray(item[1], dtype=complex), False))
-            else:
-                shapes.append(
-                    (item[0], np.asarray(item[1], dtype=complex), bool(item[2]))
-                )
+            tied_custom = bool(item[2]) if len(item) > 2 else False
+            shapes.append(
+                (item[0], np.asarray(item[1], dtype=complex), tied_custom, full_turn)
+            )
 
     sub = _subsample_indices(hyb_sph, _JD_MAX_FREQ)
     g_sub = hyb_sph[sub]
-    starts = {3: _frame_starts(3), 6: _frame_starts(6)}
+    # The symmetry frames of the operators (hybridization and H together, and H alone), per
+    # (n_par, tied, period): deterministic, so every rank and iteration scans the same frames.
+    frame_cache = {}
+
+    def starts_for(n_par, tied, period, which="all"):
+        key = (n_par, tied, period, which)
+        if key not in frame_cache:
+            src = mats_sph if which == "all" else mat_sph[None]
+            frame_cache[key] = candidate_frames(src, l, n_par, tied, period)
+        return frame_cache[key]
 
     out = []
     evaluated_shapes = []
-    for label, W, tied in shapes:
+    for label, W, tied, period in shapes:
         n_par = 3 if (tied or not spin_coupled) else 6
+        starts = starts_for(n_par, tied, period)
         terms = count_u_terms(_rotate_u4(u4, S @ W))
         if terms > budget:
             if rejected is not None:
                 # Not searched, but its weight-minimising frame says what partition the budget costs.
-                theta = _zyz_weight_minimising_frame(
-                    l, mats_sph, W, starts[n_par], tied=tied
-                )
+                theta = _zyz_weight_minimising_frame(l, mats_sph, W, starts, tied=tied)
                 m = _basis_metrics(
                     frame(theta, tied) @ W,
                     mats_sph,
@@ -817,14 +927,14 @@ def _tier1_candidates(
         def make_q_sph(theta, W=W, tied=tied):
             return frame(theta, tied) @ W
 
-        theta_w = _zyz_weight_minimising_frame(l, mats_sph, W, starts[n_par], tied=tied)
+        theta_w = _zyz_weight_minimising_frame(l, mats_sph, W, starts, tied=tied)
         anchor_thetas = [theta_w, np.zeros(n_par)]
         if (
             mat_sph is not None
             and _off_diagonal_weight(mat_sph[None], np.eye(n, dtype=complex)) > 1e-12
         ):
             theta_h = _zyz_weight_minimising_frame(
-                l, mat_sph[None], W, starts[n_par][:64], tied=tied
+                l, mat_sph[None], W, starts_for(n_par, tied, period, "H"), tied=tied
             )
             anchor_thetas.append(theta_h)
 
@@ -848,8 +958,9 @@ def _tier1_candidates(
                 mat_sph,
                 tol,
                 mat_spread,
-                starts[n_par],
+                starts,
                 anchors=anchor_thetas,
+                hyb_full=hyb_sph,
             )
             for theta in part_thetas:
                 q_sph = make_q_sph(theta)
@@ -1103,26 +1214,14 @@ def _joint_diagonalize(
     return Q
 
 
-def block_diagonalize_hyb(
-    hyb,
-    mat=None,
-    w=None,
-    x_lim=None,
-    *,
-    u4=None,
-    to_spherical=None,
-    max_u_densify=2.0,
-    tol=1e-6,
-    info=None,
-    custom_shapes=None,
-):
-    """Rotate the hybridization function (and optionally a matrix) to a near-block-diagonal basis.
+def _basis_stack(hyb, mat=None, w=None, x_lim=None):
+    """Return the matrices a basis search diagonalizes jointly, and the hybridization on the fit window.
 
-    The unitary ``Q`` jointly and approximately block-diagonalizes and diagonalizes the Hermitian and
-    anti-Hermitian parts of the hybridization function in the fit window together with ``mat``
-    (typically the local Hamiltonian), keeping the rotated Coulomb tensor ``u4`` within ``max_u_densify``.
+    Returns ``(mats, window, mat)``: the Hermitian and anti-Hermitian parts of up to
+    ``_JD_MAX_FREQ`` frequencies of ``hyb`` in the window (scaled to O(1)), plus ``mat`` with weight
+    ``_JD_MAT_WEIGHT``; ``hyb`` on the whole window; the Hermitian part of ``mat``.
     """
-    n_freq, n_orb, _ = hyb.shape
+    n_freq = hyb.shape[0]
     idx = np.arange(n_freq)
     full_window = idx
     if x_lim is not None:
@@ -1137,8 +1236,6 @@ def block_diagonalize_hyb(
         raise ValueError(
             "block_diagonalize_hyb: the hybridization and the local Hamiltonian must be finite"
         )
-    if u4 is not None and not np.all(np.isfinite(u4)):
-        raise ValueError("block_diagonalize_hyb: the Coulomb tensor must be finite")
     if len(idx) > _JD_MAX_FREQ:
         idx = idx[np.unique(np.linspace(0, len(idx) - 1, _JD_MAX_FREQ).astype(int))]
     h = hyb[idx]
@@ -1156,22 +1253,12 @@ def block_diagonalize_hyb(
         mat_scale = max(float(ev[-1] - ev[0]), _JD_MAT_FLOOR)
         weight = _JD_MAT_WEIGHT * np.sqrt(len(mats))
         mats = np.concatenate([mats, (weight * mat / mat_scale)[None]], axis=0)
-    if u4 is not None and np.isfinite(max_u_densify):
-        window = hyb[full_window]
-        Q = _choose_basis(
-            mats,
-            window,
-            mat,
-            u4,
-            to_spherical,
-            max_u_densify,
-            tol,
-            info if info is not None else {},
-            custom_shapes=custom_shapes,
-        )
-    else:
-        Q = _joint_diagonalize(mats)
+    return mats, hyb[full_window], mat
 
+
+def _align_columns(Q):
+    """Order the columns of ``Q`` like the input orbitals they overlap most and fix their phases."""
+    n_orb = Q.shape[0]
     overlap = np.round(np.abs(Q) ** 2, 6)
     rows, cols = linear_sum_assignment(-overlap)
     Q = Q[:, cols[np.argsort(rows)]]
@@ -1179,5 +1266,51 @@ def block_diagonalize_hyb(
     for column in range(n_orb):
         j = np.argmax(np.round(np.abs(Q[:, column]), 6))
         Q_full[:, column] = Q[:, column] * abs(Q[j, column]) / Q[j, column]
+    return Q_full
+
+
+def block_diagonalize_hyb(
+    hyb,
+    mat=None,
+    w=None,
+    x_lim=None,
+    *,
+    u4=None,
+    to_spherical=None,
+    max_u_densify=2.0,
+    tol=1e-6,
+    info=None,
+    custom_shapes=None,
+    u_budget=True,
+):
+    """Rotate the hybridization function (and optionally a matrix) to a near-block-diagonal basis.
+
+    The unitary ``Q`` jointly and approximately block-diagonalizes and diagonalizes the Hermitian and
+    anti-Hermitian parts of the hybridization function in the fit window together with ``mat``
+    (typically the local Hamiltonian), keeping the rotated Coulomb tensor ``u4`` within ``max_u_densify``.
+
+    ``u_budget=False``: the named shapes are still searched (and still win a tied partition), but
+    no basis is rejected for its Coulomb terms -- for a fitting basis whose interaction is not
+    solved in it (the ED basis is chosen afterwards, see :mod:`rspt2spectra.ed_basis`).
+    """
+    mats, window, mat = _basis_stack(hyb, mat, w, x_lim)
+    if u4 is not None and not np.all(np.isfinite(u4)):
+        raise ValueError("block_diagonalize_hyb: the Coulomb tensor must be finite")
+    if u4 is not None and (np.isfinite(max_u_densify) or not u_budget):
+        Q = _choose_basis(
+            mats,
+            window,
+            mat,
+            u4,
+            to_spherical,
+            max_u_densify if u_budget else np.inf,
+            tol,
+            info if info is not None else {},
+            custom_shapes=custom_shapes,
+        )
+    else:
+        Q = _joint_diagonalize(mats)
+
+    Q_full = _align_columns(Q)
     phase_hyb = np.conj(Q_full.T)[np.newaxis, :, :] @ hyb @ Q_full[np.newaxis, :, :]
     return phase_hyb, Q_full

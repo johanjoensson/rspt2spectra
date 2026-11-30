@@ -28,6 +28,12 @@ DEFAULT_U_DENSIFY = 2.0
 #: next to a valence shell (Ni 2p next to 3d in NiO) sits at about 1-2% of it.
 DEFAULT_HYB_TOL = 5e-2
 
+#: Where the impurity problem is solved: ``separate`` (the default) chooses the fitting basis for the
+#: finest block partition without a Coulomb budget and then an ED basis on the fitted model within
+#: ``u_densify`` (:mod:`rspt2spectra.ed_basis`); ``fit`` solves in the fitting basis, which then
+#: carries the budget itself (the behaviour before Dec 2026).
+ED_BASIS_MODES = ("separate", "fit")
+
 #: Bath geometries :func:`rspt2spectra.edchain.build_H_bath_v` can build.
 BATH_GEOMETRIES = ("star", "chain", "linked_chain", "peeled_linked_chain")
 
@@ -68,6 +74,8 @@ class FitOptions:
     #: Blocks whose hybridization weight in the fit window is below this fraction of the strongest
     #: block's get no bath states and do not enlarge the pool; ``0`` covers any positive weight.
     hyb_tol: float = DEFAULT_HYB_TOL
+    #: One of :data:`ED_BASIS_MODES`.
+    ed_basis: str = "separate"
 
     def __post_init__(self):
         """Refuse values and combinations the fit cannot honour."""
@@ -91,11 +99,22 @@ class FitOptions:
                 f"symm_prec must be a finite number that is not negative, got {self.symm_prec!r}"
             )
         if not np.isfinite(self.hyb_tol) or not 0 <= self.hyb_tol < 1:
-            raise ValueError(f"hyb_tol must be at least 0 and below 1, got {self.hyb_tol!r}")
+            raise ValueError(
+                f"hyb_tol must be at least 0 and below 1, got {self.hyb_tol!r}"
+            )
+        if self.ed_basis not in ED_BASIS_MODES:
+            raise ValueError(
+                f"ed_basis must be one of {', '.join(ED_BASIS_MODES)}, got {self.ed_basis!r}"
+            )
         if np.isnan(self.u_densify) or self.u_densify < 1:
             raise ValueError(
                 f"u_densify must be at least 1 (or inf), got {self.u_densify!r}"
             )
+
+    @property
+    def fit_u_budget(self):
+        """Whether ``u_densify`` applies to the fitting basis (no separate ED basis)."""
+        return self.ed_basis == "fit"
 
     @property
     def neglects_couplings(self):
@@ -125,6 +144,7 @@ _LABELS = (
     ("symm_prec", "Neglected coupling (relative)"),
     ("u_densify", "Max. Coulomb densification"),
     ("hyb_tol", "Min. hybridization weight (rel.)"),
+    ("ed_basis", "ED basis"),
 )
 
 
@@ -134,6 +154,17 @@ def _number(option, token):
         return float(re.sub(r"(?<=[0-9.])[dD](?=[+-]?\d)", "e", token))
     except ValueError:
         raise ValueError(f"'{option}' needs a number, got {token!r}") from None
+
+
+def _word(choices):
+    def read(option, token):
+        if token.lower() not in choices:
+            raise ValueError(
+                f"'{option}' must be one of {', '.join(choices)}, got {token!r}"
+            )
+        return token.lower()
+
+    return read
 
 
 #: Tokens that take the next token as a value, and how that value is read.
@@ -146,6 +177,7 @@ _VALUED = {
     "symmetry_prec": ("symm_prec", _number),
     "u_densify": ("u_densify", _number),
     "hyb_tol": ("hyb_tol", _number),
+    "ed_basis": ("ed_basis", _word(ED_BASIS_MODES)),
 }
 
 #: Tokens that set a flag.

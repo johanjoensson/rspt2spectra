@@ -58,7 +58,10 @@ BLOCK_EQUIVALENCE_TOL = 1e-6
 #: Identifies how the fitting basis and the block partition are decided.  Anything stored that
 #: depends on them (a reusable bath fit) must be keyed on it: a changed rotation changes the basis
 #: even where the partition does not change.
-BLOCKING_VERSION = "joint-jacobi-v3;h-weight=0.1;h-scale=max(spread,min-broadening);u-aware-zyz-blockiness-v4"
+BLOCKING_VERSION = (
+    "joint-jacobi-v3;h-weight=0.1;h-scale=max(spread,min-broadening);u-aware-zyz-blockiness-v4;"
+    "constellation-frames-lm-v1"
+)
 
 
 def _partition(hyb, H, tol):
@@ -147,7 +150,15 @@ def fit_window(w, hyb, valence_bath_only):
 
 
 def fit_fingerprint(
-    hyb, H_local, u4, to_spherical, symm_prec, u_densify, x_lim, custom_shapes=None
+    hyb,
+    H_local,
+    u4,
+    to_spherical,
+    symm_prec,
+    u_densify,
+    x_lim,
+    custom_shapes=None,
+    u_budget=True,
 ):
     """Return a hex digest of what the fit is made from.
 
@@ -155,7 +166,7 @@ def fit_fingerprint(
     input) or has to be redone (a new DMFT iteration).  Only inputs are hashed, never the output of
     the rotation, so the decision does not depend on BLAS details.
     """
-    u_aware = u4 is not None and np.isfinite(u_densify)
+    u_aware = u4 is not None and (np.isfinite(u_densify) or not u_budget)
     shapes_bytes = b""
     if u_aware and custom_shapes:
         shapes_bytes = b"".join(
@@ -167,7 +178,8 @@ def fit_fingerprint(
         + np.ascontiguousarray(H_local).tobytes()
         # the Coulomb tensor and shell rotation steer the basis choice, but only when the choice looks at them
         + (
-            np.ascontiguousarray(u4).tobytes() + repr(float(u_densify)).encode()
+            np.ascontiguousarray(u4).tobytes()
+            + (repr(float(u_densify)).encode() if u_budget else b"no-u-budget")
             if u_aware
             else b""
         )
@@ -282,6 +294,7 @@ def prepare_hyb_fit(
     max_u_densify=2.0,
     comm=None,
     custom_shapes=None,
+    u_budget=True,
 ):
     """Prepare the fitting basis and block partition for a hybridization fit.
 
@@ -333,6 +346,10 @@ def prepare_hyb_fit(
         :func:`_decide_on_root`).
     custom_shapes : sequence of tuple, optional
         Additional localized orbital representations ``(label, W[, tied])`` to test in the SO(3) tier.
+    u_budget : bool, default True
+        Whether ``max_u_densify`` applies to the fitting basis.  ``False`` when the interaction is
+        solved in a basis chosen afterwards (:func:`rspt2spectra.ed_basis.choose_ed_basis`): the
+        named shapes are still searched, but none is rejected for its Coulomb terms.
 
     Returns
     -------
@@ -355,6 +372,7 @@ def prepare_hyb_fit(
         to_spherical,
         max_u_densify,
         custom_shapes,
+        u_budget,
     )
     return _decide_on_root(comm, lambda: _prepare_hyb_fit(*args))
 
@@ -372,6 +390,7 @@ def _prepare_hyb_fit(
     to_spherical,
     max_u_densify,
     custom_shapes=None,
+    u_budget=True,
 ):
     if equiv_tol is None:
         equiv_tol = BLOCK_EQUIVALENCE_TOL
@@ -387,6 +406,7 @@ def _prepare_hyb_fit(
         tol=tol,
         info=basis_info,
         custom_shapes=custom_shapes,
+        u_budget=u_budget,
     )
     if verbose and basis_info:
         n_in, n_out = basis_info["u_terms_input"], basis_info["u_terms"]
@@ -400,7 +420,8 @@ def _prepare_hyb_fit(
         print(
             f"Fitting basis: {basis_info['tier']}{', ' + basis_info['shape'] if basis_info.get('shape') else ''}; "
             f"Coulomb tensor terms {n_in} -> {n_out} "
-            f"(x{n_out / max(n_in, 1):.2f}, allowed x{max_u_densify:g}){extra_txt}."
+            f"(x{n_out / max(n_in, 1):.2f}, "
+            f"{f'allowed x{max_u_densify:g}' if u_budget else 'no budget: the ED basis applies u_densify'}){extra_txt}."
         )
         for label, terms, largest, n_blocks in basis_info.get(
             "finer_beyond_budget", ()
@@ -442,7 +463,15 @@ def _prepare_hyb_fit(
         x_lim=x_lim,
         neglected_couplings=neglected,
         fingerprint=fit_fingerprint(
-            hyb, H_local, u4, to_spherical, tol, max_u_densify, x_lim, custom_shapes
+            hyb,
+            H_local,
+            u4,
+            to_spherical,
+            tol,
+            max_u_densify,
+            x_lim,
+            custom_shapes,
+            u_budget,
         ),
     )
 
