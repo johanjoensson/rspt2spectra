@@ -51,6 +51,10 @@ local_scheme = "node-and-date"
 [tool.ruff]
 line-length = 120
 
+# Keep black (if run locally) in agreement with `ruff format`, which CI enforces.
+[tool.black]
+line-length = 120
+
 [tool.ruff.lint]
 select = ["E", "F", "B", "C4", "PL", "A", "SIM", "RUF", "PGH", "I", "D"]
 ignore = [

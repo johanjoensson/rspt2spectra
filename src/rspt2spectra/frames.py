@@ -178,9 +178,7 @@ class TensorDecomposition:
 def majorana_points(c):
     """Return the ``2K`` directions of the Majorana constellation of a rank-``K`` coefficient vector (``q = -K..K``)."""
     K = (len(c) - 1) // 2
-    coef = np.array(
-        [math.sqrt(math.comb(2 * K, K + q)) * c[q + K] for q in range(-K, K + 1)]
-    )
+    coef = np.array([math.sqrt(math.comb(2 * K, K + q)) * c[q + K] for q in range(-K, K + 1)])
     big = np.max(np.abs(coef))
     if big == 0:
         return []
@@ -191,11 +189,7 @@ def majorana_points(c):
     for w in np.roots(trimmed):
         th = 2 * math.atan(abs(w))
         ph = -float(np.angle(w))
-        pts.append(
-            np.array(
-                [math.sin(th) * math.cos(ph), math.sin(th) * math.sin(ph), math.cos(th)]
-            )
-        )
+        pts.append(np.array([math.sin(th) * math.cos(ph), math.sin(th) * math.sin(ph), math.cos(th)]))
     return pts
 
 
@@ -298,9 +292,7 @@ def symmetry_frames(pts, phi_period=math.pi / 2, pair_tol=0.02, max_triples=24):
     harmonics, ``0`` when every rotation about z is a phase, ``2 pi`` when none is): x axes are
     taken modulo it.
     """
-    P = np.array(
-        [v for v in _merge_axes([_unit(p) for p in pts], 3e-3) if v is not None]
-    ).reshape(-1, 3)
+    P = np.array([v for v in _merge_axes([_unit(p) for p in pts], 3e-3) if v is not None]).reshape(-1, 3)
     P = P[:_MAX_POINT_AXES]
     full = np.array(pts[:_MAX_POINTS], dtype=float).reshape(-1, 3)
     cand = [P, np.eye(3)]
@@ -309,9 +301,7 @@ def symmetry_frames(pts, phi_period=math.pi / 2, pair_tol=0.02, max_triples=24):
         cand += [P[i] + P[j], P[i] - P[j], np.cross(P[i], P[j])]
     if 3 <= len(full) <= max_triples:
         t = np.array(list(itertools.combinations(range(len(full)), 3)))
-        cand.append(
-            np.cross(full[t[:, 1]] - full[t[:, 0]], full[t[:, 2]] - full[t[:, 0]])
-        )
+        cand.append(np.cross(full[t[:, 1]] - full[t[:, 0]], full[t[:, 2]] - full[t[:, 0]]))
     C = np.concatenate(cand)
     C = C[np.linalg.norm(C, axis=1) > 1e-8]
     axes = _unique_rows(_canon_rows(C))
@@ -321,11 +311,7 @@ def symmetry_frames(pts, phi_period=math.pi / 2, pair_tol=0.02, max_triples=24):
     signed = np.concatenate([full, -full]) if len(full) else np.zeros((0, 3))
     frames = []
     for z in axes:
-        ref = (
-            np.cross(z, [0.0, 0.0, 1.0])
-            if abs(z[2]) < 0.9
-            else np.cross(z, [1.0, 0.0, 0.0])
-        )
+        ref = np.cross(z, [0.0, 0.0, 1.0]) if abs(z[2]) < 0.9 else np.cross(z, [1.0, 0.0, 0.0])
         ref /= np.linalg.norm(ref)
         ref2 = np.cross(z, ref)
         if phi_period == 0:
@@ -341,9 +327,7 @@ def symmetry_frames(pts, phi_period=math.pi / 2, pair_tol=0.02, max_triples=24):
             i, j = np.triu_indices(len(U), 1)
             sel = np.abs(np.abs(h[i]) - np.abs(h[j])) < pair_tol
             xs += [U[i[sel]] + U[j[sel]], U[i[sel]] - U[j[sel]]]
-        X = np.concatenate(
-            xs
-        )  # in order of reliability: perpendicular axes, projections, bisectors
+        X = np.concatenate(xs)  # in order of reliability: perpendicular axes, projections, bisectors
         good = np.linalg.norm(X - (X @ z)[:, None] * z, axis=1) > 1e-8
         phi = np.arctan2(X @ ref2, X @ ref)[good]
         if len(phi) == 0:
@@ -353,9 +337,7 @@ def symmetry_frames(pts, phi_period=math.pi / 2, pair_tol=0.02, max_triples=24):
         chosen = []
         start = 0
         ps = phi[order]
-        for k in range(
-            1, len(ps) + 1
-        ):  # clusters of (numerically) equal angles: keep the most reliable
+        for k in range(1, len(ps) + 1):  # clusters of (numerically) equal angles: keep the most reliable
             if k == len(ps) or ps[k] - ps[k - 1] > 1e-9:
                 chosen.append(phi[order[start:k].min()])
                 start = k
@@ -392,9 +374,7 @@ def euler_grid(grid=GRID):
     ]
 
 
-def candidate_frames(
-    mats_sph, l, n_par, tied, phi_period, max_spin_frames=8, grid=GRID
-):
+def candidate_frames(mats_sph, l, n_par, tied, phi_period, max_spin_frames=8, grid=GRID):
     """Frames (arrays of ``n_par`` ZYZ angles) for a shape, from the constellation of ``mats_sph``.
 
     ``n_par = 3``: one frame for the orbitals (and, if ``tied``, the spin); ``n_par = 6``: an
@@ -484,10 +464,7 @@ class FrameModel:
             tied,
             n_par,
         )
-        self.mats = (
-            np.asarray(mats, dtype=complex)
-            / np.asarray(scales, dtype=float)[:, None, None]
-        )
+        self.mats = np.asarray(mats, dtype=complex) / np.asarray(scales, dtype=float)[:, None, None]
 
     def _D(self, theta):
         Do, dDo = self._grad(self.l, theta[:3])
@@ -544,12 +521,7 @@ def refine_partition(model, theta0, labels, maxiter=60):
 
     def jac(x):
         _, dA = model.rotated_and_grad(x)
-        return np.array(
-            [
-                np.concatenate([d[:, mask].real.ravel(), d[:, mask].imag.ravel()])
-                for d in dA
-            ]
-        ).T
+        return np.array([np.concatenate([d[:, mask].real.ravel(), d[:, mask].imag.ravel()]) for d in dA]).T
 
     if 2 * int(np.sum(mask)) * len(model.mats) >= len(theta0):
         try:
@@ -572,14 +544,10 @@ def refine_partition(model, theta0, labels, maxiter=60):
         Am = A[:, mask]
         return (
             float(np.sum(np.abs(Am) ** 2)),
-            np.array(
-                [2 * float(np.sum(np.real(np.conj(Am) * d[:, mask]))) for d in dA]
-            ),
+            np.array([2 * float(np.sum(np.real(np.conj(Am) * d[:, mask]))) for d in dA]),
         )
 
-    return minimize(
-        f, theta0, jac=True, method="BFGS", options=dict(gtol=1e-15, maxiter=maxiter)
-    ).x
+    return minimize(f, theta0, jac=True, method="BFGS", options=dict(gtol=1e-15, maxiter=maxiter)).x
 
 
 #: Exponents of the minimax polish (continuation of a smooth p-norm towards the maximum).
@@ -614,14 +582,10 @@ def minimax_polish(model, theta0, labels, score, maxiter=100):
                 return 0.0, np.zeros(len(t))
             # d|a| = Re(conj(a) da) / |a|;  d(S^(1/p)) = S^(1/p-1) sum u^(p-2) Re(conj(a) da) / m0^2
             wgt = np.where(u > 0, u ** (p - 2), 0.0) / m0**2
-            grad = np.array(
-                [float(np.sum(wgt * np.real(np.conj(a) * d[:, mask]))) for d in dA]
-            )
+            grad = np.array([float(np.sum(wgt * np.real(np.conj(a) * d[:, mask]))) for d in dA])
             return m0 * S ** (1.0 / p), m0 * S ** (1.0 / p - 1.0) * grad
 
-        x = minimize(
-            f, x, jac=True, method="BFGS", options=dict(gtol=1e-8, maxiter=maxiter)
-        ).x
+        x = minimize(f, x, jac=True, method="BFGS", options=dict(gtol=1e-8, maxiter=maxiter)).x
         s = score(x)
         if s < best[0]:
             best = (s, x.copy())

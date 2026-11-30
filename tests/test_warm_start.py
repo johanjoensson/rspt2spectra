@@ -65,9 +65,7 @@ def test_warm_refit_holds_the_basin_across_a_near_tie(previous):
     assert info["status"] == "held"
     np.testing.assert_allclose(np.sort(eb), np.sort(previous), atol=1e-12)
     # What was given up is within the margin.
-    assert info["cost held"] <= min(info["cost refined"], info["cost global"]) / (
-        1 - 0.05
-    )
+    assert info["cost held"] <= min(info["cost refined"], info["cost global"]) / (1 - 0.05)
 
 
 def test_a_clearly_better_minimum_replaces_the_warm_fit(previous):
@@ -78,9 +76,7 @@ def test_a_clearly_better_minimum_replaces_the_warm_fit(previous):
     np.testing.assert_allclose(np.sort(eb), np.sort(cold), atol=1e-6)
 
 
-@pytest.mark.parametrize(
-    ("tol", "s", "status"), [(0.0, 1.002, "replaced"), (1.0, 1.3, "held")]
-)
+@pytest.mark.parametrize(("tol", "s", "status"), [(0.0, 1.002, "replaced"), (1.0, 1.3, "held")])
 def test_the_margin_decides(previous, tol, s, status):
     # tol=0: the cheapest candidate wins. tol=1: the previous energies are never moved.
     _, info = _fit(s, bath_guess=previous, warm_accept_tol=tol)
@@ -92,7 +88,7 @@ def test_held_keeps_the_energies_where_the_refinement_would_move_them(previous):
     eb_held, info = _fit(1.02, bath_guess=previous, warm_accept_tol=0.5)
     assert info["status"] == "held"
     np.testing.assert_allclose(np.sort(eb_held), np.sort(previous), atol=1e-12)
-    eb_moved, info_moved = _fit(1.02, bath_guess=previous, warm_accept_tol=0.0)
+    _eb_moved, info_moved = _fit(1.02, bath_guess=previous, warm_accept_tol=0.0)
     assert info_moved["cost held"] == pytest.approx(info["cost held"])
     # The held cost is the cost of the same objective the other candidates are priced with.
     assert info["cost held"] >= min(info["cost refined"], info["cost global"]) - 1e-12

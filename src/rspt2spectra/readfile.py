@@ -283,11 +283,7 @@ def read_projection_file(path):
         else:
             version = int(first[0])
             start = 2
-            set_sizes = (
-                [int(x) for x in _projection_values(lines[1])]
-                if version in (0, 1)
-                else []
-            )
+            set_sizes = [int(x) for x in _projection_values(lines[1])] if version in (0, 1) else []
     except (ValueError, IndexError) as exc:
         fail(1, f"cannot parse header: {exc}")
     if len(first) < 3 and version not in (0, 1):
@@ -351,13 +347,17 @@ def parse_observables(out_file="out", prefix="."):
         real = [[float(x) for x in lines[i + 2 + r].split()] for r in range(n)]
         imag = [[float(x) for x in lines[i + 3 + n + r].split()] for r in range(n)]
         if any(len(row) != n for row in real + imag):
-            raise ValueError(f"observable {lines[i].strip()!r} for cluster {cluster}: not a square {n}x{n} real+imaginary block")
+            raise ValueError(
+                f"observable {lines[i].strip()!r} for cluster {cluster}: not a square {n}x{n} real+imaginary block"
+            )
         return np.array(real) + 1j * np.array(imag)
 
     def flush():
         if dipole is not None and cluster is not None:
             if len(dipole[1]) != 3:
-                raise ValueError(f"cluster {cluster}: dipole group {dipole[0]} has {len(dipole[1])} components, expected 3")
+                raise ValueError(
+                    f"cluster {cluster}: dipole group {dipole[0]} has {len(dipole[1])} components, expected 3"
+                )
             out[cluster][dipole[0]] = np.array(dipole[1])
 
     for i, line in enumerate(lines):

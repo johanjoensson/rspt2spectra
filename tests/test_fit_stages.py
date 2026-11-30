@@ -45,24 +45,9 @@ def test_the_fingerprint_follows_the_inputs_and_not_the_run():
     a = prepare_hyb_fit(hyb, H, tol=1e-2, verbose=False, w=w, x_lim=(-2, 2))
     b = prepare_hyb_fit(hyb, H, tol=1e-2, verbose=False, w=w, x_lim=(-2, 2))
     assert a.fingerprint == b.fingerprint
-    assert (
-        a.fingerprint
-        != prepare_hyb_fit(
-            hyb * 1.0001, H, tol=1e-2, verbose=False, w=w, x_lim=(-2, 2)
-        ).fingerprint
-    )
-    assert (
-        a.fingerprint
-        != prepare_hyb_fit(
-            hyb, H, tol=2e-2, verbose=False, w=w, x_lim=(-2, 2)
-        ).fingerprint
-    )
-    assert (
-        a.fingerprint
-        != prepare_hyb_fit(
-            hyb, H, tol=1e-2, verbose=False, w=w, x_lim=(-1, 2)
-        ).fingerprint
-    )
+    assert a.fingerprint != prepare_hyb_fit(hyb * 1.0001, H, tol=1e-2, verbose=False, w=w, x_lim=(-2, 2)).fingerprint
+    assert a.fingerprint != prepare_hyb_fit(hyb, H, tol=2e-2, verbose=False, w=w, x_lim=(-2, 2)).fingerprint
+    assert a.fingerprint != prepare_hyb_fit(hyb, H, tol=1e-2, verbose=False, w=w, x_lim=(-1, 2)).fingerprint
 
 
 def test_the_fingerprint_ignores_the_coulomb_tensor_when_the_basis_does():
@@ -109,6 +94,4 @@ def test_fit_bath_returns_a_stored_fit_sorted_and_flat_without_fitting(monkeypat
     for eb, vb, n in zip(fit.ebs_star, fit.vs_star, sizes):
         assert list(eb) == [-0.5, 0.5]  # sorted
         assert vb.shape == (2, 1, n)
-        assert np.allclose(vb[0], 0.2) and np.allclose(
-            vb[1], 0.1
-        )  # followed the energies
+        assert np.allclose(vb[0], 0.2) and np.allclose(vb[1], 0.1)  # followed the energies

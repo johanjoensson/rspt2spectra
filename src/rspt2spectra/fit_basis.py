@@ -219,9 +219,7 @@ def _cubic_field_operator(l):
     Lp, Lm = Lx + 1j * Ly, Lx - 1j * Ly
     L2 = l * (l + 1)
     Lz2 = Lz @ Lz
-    O40 = (
-        35 * Lz2 @ Lz2 - (30 * L2 - 25) * Lz2 + (3 * L2**2 - 6 * L2) * np.eye(2 * l + 1)
-    )
+    O40 = 35 * Lz2 @ Lz2 - (30 * L2 - 25) * Lz2 + (3 * L2**2 - 6 * L2) * np.eye(2 * l + 1)
     O44 = 0.5 * (np.linalg.matrix_power(Lp, 4) + np.linalg.matrix_power(Lm, 4))
     return O40 + 5 * O44
 
@@ -348,9 +346,7 @@ def _basis_metrics(Q, mats, total_off, hyb, mat, tol, mat_spread=None):
     c = _coupling_matrix(Q, hyb, mat, tol, mat_spread=mat_spread)
     key, between = _quality(c, tol)
     b_max = int(key[0])
-    sub_thresholds = tuple(
-        float(_block_threshold(c, k)) for k in range(b_max - 1, 0, -1)
-    )
+    sub_thresholds = tuple(float(_block_threshold(c, k)) for k in range(b_max - 1, 0, -1))
     next_split = sub_thresholds[0] if sub_thresholds else 0.0
     off_ratio = _off_diagonal_weight(mats, Q) / max(total_off, 1e-300)
     return {
@@ -368,22 +364,11 @@ def _blockiness_better(cand, best, tol, gain=0.05):
 
     Meant for two bases that give the same partition at ``tol`` with ``b_max > 1``.
     """
-    if (
-        max(cand["next_split"], best["next_split"]) <= 0.1 * tol
-        and max(cand["off_ratio"], best["off_ratio"]) <= 1e-6
-    ):
+    if max(cand["next_split"], best["next_split"]) <= 0.1 * tol and max(cand["off_ratio"], best["off_ratio"]) <= 1e-6:
         return False
-    split_better = (
-        best["next_split"] > 0.1 * tol
-        and cand["next_split"] < (1.0 - gain) * best["next_split"]
-    )
-    split_not_worse = (
-        cand["next_split"] <= (1.0 + gain) * best["next_split"] + 0.1 * tol
-    )
-    off_better = (
-        best["off_ratio"] > 1e-6
-        and cand["off_ratio"] < (1.0 - gain) * best["off_ratio"]
-    )
+    split_better = best["next_split"] > 0.1 * tol and cand["next_split"] < (1.0 - gain) * best["next_split"]
+    split_not_worse = cand["next_split"] <= (1.0 + gain) * best["next_split"] + 0.1 * tol
+    off_better = best["off_ratio"] > 1e-6 and cand["off_ratio"] < (1.0 - gain) * best["off_ratio"]
     off_not_worse = cand["off_ratio"] <= (1.0 + gain) * best["off_ratio"] + 1e-6
     return (split_better and off_not_worse) or (off_better and split_not_worse)
 
@@ -401,10 +386,7 @@ def _frame_better(cand, best, tol):
             return True
         if _blockiness_better(best, cand, tol, gain=0.05):
             return False
-        if (
-            cand["next_split"] <= best["next_split"] * 1.01 + 0.1 * tol
-            and cand["off_ratio"] < best["off_ratio"] - 1e-6
-        ):
+        if cand["next_split"] <= best["next_split"] * 1.01 + 0.1 * tol and cand["off_ratio"] < best["off_ratio"] - 1e-6:
             return True
     return False
 
@@ -462,9 +444,7 @@ def _zyz_weight_minimising_frame(l, mats_sph, W, starts, tied=False, improvement
         grad_orb = [np.real(np.vdot(G_orb, dDo_k)) for dDo_k in dDo]
         if tied:
             G_sp = np.einsum("bd,abcd->ac", Do.conj(), G_D)
-            grad = np.array(
-                [go + np.real(np.vdot(G_sp, dDs_k)) for go, dDs_k in zip(grad_orb, dDs)]
-            )
+            grad = np.array([go + np.real(np.vdot(G_sp, dDs_k)) for go, dDs_k in zip(grad_orb, dDs)])
         elif n_par == 6:
             G_sp = np.einsum("bd,abcd->ac", Do.conj(), G_D)
             grad_sp = [np.real(np.vdot(G_sp, dDs_k)) for dDs_k in dDs]
@@ -487,9 +467,7 @@ def _zyz_weight_minimising_frame(l, mats_sph, W, starts, tied=False, improvement
     return _canonical_zyz_angles(best_theta)
 
 
-def _partition_frames(
-    l, W, tied, g_sub, mat_sph, tol, mat_spread, starts, anchors=(), hyb_full=None
-):
+def _partition_frames(l, W, tied, g_sub, mat_sph, tol, mat_spread, starts, anchors=(), hyb_full=None):
     """Frames that give the finest block partition at ``tol`` or smallest sub-block splitting thresholds.
 
     ``starts`` are the symmetry frames of the shape (:func:`rspt2spectra.frames.candidate_frames`).
@@ -538,9 +516,7 @@ def _partition_frames(
     if mat_sph is not None:
         H_b = np.einsum("nai,ab,nbj->nij", Q_b.conj(), mat_sph, Q_b)
         abs_H_b = np.abs(H_b)
-        min_broad = np.min(
-            np.mean(np.abs(np.einsum("nwii->nwi", G_b).imag), axis=1), axis=1
-        )
+        min_broad = np.min(np.mean(np.abs(np.einsum("nwii->nwi", G_b).imag), axis=1), axis=1)
 
     fast_scores = []
     fast_c = []
@@ -578,11 +554,7 @@ def _partition_frames(
     full = g_sub if hyb_full is None else hyb_full
     G_best = _rotate_set(full, _zyz_shell_rotation(l, best, tied=tied) @ W)
     g_scale = max(_g_scale(G_best), 1e-300)
-    h_scale = (
-        max(mat_spread, _min_broadening(G_best), 1e-300)
-        if mat_sph is not None
-        else None
-    )
+    h_scale = max(mat_spread, _min_broadening(G_best), 1e-300) if mat_sph is not None else None
 
     def make_model(freq_mats):
         mats = list(freq_mats)
@@ -630,9 +602,7 @@ def _partition_frames(
                 best_x, best_s = y, s_y
         return best_x, best_s
 
-    targets = [
-        largest - step for step in range(1, min(largest, 5)) if largest - step >= 1
-    ]
+    targets = [largest - step for step in range(1, min(largest, 5)) if largest - step >= 1]
     for target in targets:
 
         def score(theta, tgt=target):
@@ -640,9 +610,7 @@ def _partition_frames(
 
         best_target_fun = _block_threshold(coupling_full(best), target)
         best_target_x = None
-        for p, labels in _partition_seeds(
-            starts_arr, fast_c, [best] + list(anchors), coupling, target
-        ):
+        for p, labels in _partition_seeds(starts_arr, fast_c, [best] + list(anchors), coupling, target):
             x = alternate(model, coupling, p, labels, score, tol=tol)
             x, fun = exchange(x, target)
             if fun < best_target_fun - 1e-6:
@@ -679,9 +647,7 @@ def _partition_seeds(starts, fast_c, extra, coupling, target):
             labels = capped_partition(c, cap)
             between = c[labels[:, None] != labels[None, :]]
             r0 = float(between.max()) if between.size else 0.0
-            key = tuple(
-                sorted(tuple(np.flatnonzero(labels == b)) for b in np.unique(labels))
-            )
+            key = tuple(sorted(tuple(np.flatnonzero(labels == b)) for b in np.unique(labels)))
             groups.setdefault(key, []).append((r0, theta, labels))
 
     for theta in extra:
@@ -711,14 +677,10 @@ _PARTITION_N_GROUPS = 8
 _PARTITION_FRAMES_PER_GROUP = 2
 _JD_MAX_FREQ = 50
 _JD_MAX_SWEEPS = 100
-_JD_SKIP = (
-    1e-8  # relative to the O(1) scaled matrices; couplings below are numerical noise
-)
+_JD_SKIP = 1e-8  # relative to the O(1) scaled matrices; couplings below are numerical noise
 _JD_REL_DECREASE = 1e-10  # stop when a sweep removes less than this fraction of the off-diagonal weight
 _JD_MAT_WEIGHT = 0.1  # weight of H relative to the whole hyb set: H breaks hyb degeneracies, hyb sets the basis
-_JD_MAT_FLOOR = (
-    1e-3  # Ry; crystal-field spread below this is noise when weighting H against hyb
-)
+_JD_MAT_FLOOR = 1e-3  # Ry; crystal-field spread below this is noise when weighting H against hyb
 
 
 def _subsample_indices(hyb_win, max_freq=_JD_MAX_FREQ):
@@ -739,9 +701,7 @@ def _subsample_indices(hyb_win, max_freq=_JD_MAX_FREQ):
     pair_max = np.max(abs_h, axis=0)
     coupled = pair_max > 0
     # strongest pairs first, so a truncation below drops the weakest peaks
-    peak_idx = np.argmax(abs_h, axis=0)[coupled][
-        np.argsort(-pair_max[coupled], kind="stable")
-    ]
+    peak_idx = np.argmax(abs_h, axis=0)[coupled][np.argsort(-pair_max[coupled], kind="stable")]
 
     # 2. Spectral-weight quantiles
     cdf = np.cumsum(frob) / total_frob
@@ -760,11 +720,7 @@ def _subsample_indices(hyb_win, max_freq=_JD_MAX_FREQ):
         peaks = peak_idx[np.sort(first)][:max_freq]
         rest = np.setdiff1d(combined, peaks)
         n_fill = min(max_freq - len(peaks), len(rest))
-        fill = (
-            rest[np.unique(np.linspace(0, len(rest) - 1, n_fill).astype(int))]
-            if n_fill > 0
-            else rest[:0]
-        )
+        fill = rest[np.unique(np.linspace(0, len(rest) - 1, n_fill).astype(int))] if n_fill > 0 else rest[:0]
         combined = np.union1d(peaks, fill)
     return combined
 
@@ -809,12 +765,7 @@ def _tier1_candidates(
 
     # The interaction must survive a generic rotation of both frames, else this is not the shell
     # we think it is (or U is not rotationally invariant) and the premise of the tier is gone.
-    u_op = (
-        u4
-        - u4.transpose(1, 0, 2, 3)
-        - u4.transpose(0, 1, 3, 2)
-        + u4.transpose(1, 0, 3, 2)
-    )
+    u_op = u4 - u4.transpose(1, 0, 2, 3) - u4.transpose(0, 1, 3, 2) + u4.transpose(1, 0, 3, 2)
     scale = max(float(np.max(np.abs(u_op))), 1e-300)
     for angles in ([0.7, 1.1, 0.4, -0.5, 0.9, 0.3], [-0.3, 0.8, 1.2, 0.8, 0.6, 1.0]):
         probe = S @ frame(np.array(angles)) @ np.conj(S.T)
@@ -836,9 +787,7 @@ def _tier1_candidates(
     mats_sph = np.conj(S.T)[None] @ mats @ S[None]
     hyb_sph = np.conj(S.T)[None] @ hyb @ S[None]
     mat_sph = None if mat is None else np.conj(S.T) @ mat @ S
-    spin_coupled = float(
-        np.sum(np.abs(mats_sph[:, :half, half:]) ** 2)
-    ) > 1e-12 * float(np.sum(np.abs(mats) ** 2))
+    spin_coupled = float(np.sum(np.abs(mats_sph[:, :half, half:]) ** 2)) > 1e-12 * float(np.sum(np.abs(mats) ** 2))
 
     # The last entry is the rotation about the local z axis that only relabels (or rephases) the
     # orbitals of the shape: second axes are searched modulo it (0: every rotation about z is a phase).
@@ -873,9 +822,7 @@ def _tier1_candidates(
     if custom_shapes:
         for item in custom_shapes:
             tied_custom = bool(item[2]) if len(item) > 2 else False
-            shapes.append(
-                (item[0], np.asarray(item[1], dtype=complex), tied_custom, full_turn)
-            )
+            shapes.append((item[0], np.asarray(item[1], dtype=complex), tied_custom, full_turn))
 
     sub = _subsample_indices(hyb_sph, _JD_MAX_FREQ)
     g_sub = hyb_sph[sub]
@@ -929,21 +876,14 @@ def _tier1_candidates(
 
         theta_w = _zyz_weight_minimising_frame(l, mats_sph, W, starts, tied=tied)
         anchor_thetas = [theta_w, np.zeros(n_par)]
-        if (
-            mat_sph is not None
-            and _off_diagonal_weight(mat_sph[None], np.eye(n, dtype=complex)) > 1e-12
-        ):
-            theta_h = _zyz_weight_minimising_frame(
-                l, mat_sph[None], W, starts_for(n_par, tied, period, "H"), tied=tied
-            )
+        if mat_sph is not None and _off_diagonal_weight(mat_sph[None], np.eye(n, dtype=complex)) > 1e-12:
+            theta_h = _zyz_weight_minimising_frame(l, mat_sph[None], W, starts_for(n_par, tied, period, "H"), tied=tied)
             anchor_thetas.append(theta_h)
 
         best_m, best_q_sph, best_theta = None, None, None
         for theta in anchor_thetas:
             q_sph = make_q_sph(theta)
-            m = _basis_metrics(
-                q_sph, mats_sph, total, hyb_sph, mat_sph, tol, mat_spread=mat_spread
-            )
+            m = _basis_metrics(q_sph, mats_sph, total, hyb_sph, mat_sph, tol, mat_spread=mat_spread)
             if best_m is None or _frame_better(m, best_m, tol):
                 best_m, best_q_sph, best_theta = m, q_sph, theta
 
@@ -964,9 +904,7 @@ def _tier1_candidates(
             )
             for theta in part_thetas:
                 q_sph = make_q_sph(theta)
-                m = _basis_metrics(
-                    q_sph, mats_sph, total, hyb_sph, mat_sph, tol, mat_spread=mat_spread
-                )
+                m = _basis_metrics(q_sph, mats_sph, total, hyb_sph, mat_sph, tol, mat_spread=mat_spread)
                 if _frame_better(m, best_m, tol):
                     best_m, best_q_sph, best_theta = m, q_sph, theta
 
@@ -1019,9 +957,7 @@ def _choose_basis(
         if terms > budget:
             return False
         if metrics is None:
-            metrics = _basis_metrics(
-                Q, mats, total_off, hyb_window, mat, tol, mat_spread=mat_spread
-            )
+            metrics = _basis_metrics(Q, mats, total_off, hyb_window, mat, tol, mat_spread=mat_spread)
         cand = {
             "tier": tier,
             "label": label,
@@ -1047,10 +983,7 @@ def _choose_basis(
                         if _margin_better(best["margin"], cand["margin"], tol):
                             return False
                     elif terms > best["terms"]:
-                        if not (
-                            best["margin"] > 0.1 * tol
-                            and cand["margin"] < 0.95 * best["margin"]
-                        ):
+                        if not (best["margin"] > 0.1 * tol and cand["margin"] < 0.95 * best["margin"]):
                             return False
                     else:
                         if not _margin_better(cand["margin"], best["margin"], tol):
@@ -1091,12 +1024,8 @@ def _choose_basis(
     if not consider("free rotation", "", Q_free):
         free_terms = count_u_terms(_rotate_u4(u4, Q_free))
         if best and free_terms > budget:
-            m_free = _basis_metrics(
-                Q_free, mats, total_off, hyb_window, mat, tol, mat_spread=mat_spread
-            )
-            rejected.append(
-                {"label": "free rotation", "terms": free_terms, "key": m_free["key"]}
-            )
+            m_free = _basis_metrics(Q_free, mats, total_off, hyb_window, mat, tol, mat_spread=mat_spread)
+            rejected.append({"label": "free rotation", "terms": free_terms, "key": m_free["key"]})
         consider(
             "budgeted free rotation",
             "",
@@ -1121,9 +1050,7 @@ def _choose_basis(
     return best["Q"]
 
 
-def _joint_diagonalize(
-    mats, max_sweeps=_JD_MAX_SWEEPS, skip=_JD_SKIP, Q0=None, u4=None, budget=None
-):
+def _joint_diagonalize(mats, max_sweeps=_JD_MAX_SWEEPS, skip=_JD_SKIP, Q0=None, u4=None, budget=None):
     """Approximately diagonalize a set of Hermitian matrices with one unitary.
 
     Complex Jacobi iteration after Cardoso and Souloumiac: every sweep rotates each
@@ -1152,9 +1079,7 @@ def _joint_diagonalize(
     )
 
     def off_weight():
-        return float(
-            np.sum(np.abs(A) ** 2) - np.sum(np.abs(np.einsum("mii->mi", A)) ** 2)
-        )
+        return float(np.sum(np.abs(A) ** 2) - np.sum(np.abs(np.einsum("mii->mi", A)) ** 2))
 
     previous = off_weight()
     for _ in range(max_sweeps):
@@ -1229,13 +1154,8 @@ def _basis_stack(hyb, mat=None, w=None, x_lim=None):
         in_window = np.flatnonzero((w >= x_lim[0]) & (w <= x_lim[1]))
         if len(in_window) > 0:
             idx = full_window = in_window
-    if not (
-        np.all(np.isfinite(hyb[full_window]))
-        and (mat is None or np.all(np.isfinite(mat)))
-    ):
-        raise ValueError(
-            "block_diagonalize_hyb: the hybridization and the local Hamiltonian must be finite"
-        )
+    if not (np.all(np.isfinite(hyb[full_window])) and (mat is None or np.all(np.isfinite(mat)))):
+        raise ValueError("block_diagonalize_hyb: the hybridization and the local Hamiltonian must be finite")
     if len(idx) > _JD_MAX_FREQ:
         idx = idx[np.unique(np.linspace(0, len(idx) - 1, _JD_MAX_FREQ).astype(int))]
     h = hyb[idx]

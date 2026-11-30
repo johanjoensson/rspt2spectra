@@ -25,9 +25,7 @@ def _quadrupole_u4(l=L):
 def _diagonal_model(seed=0, n_bath_per=2):
     """A model that is diagonal in the fitting basis: every orbital has its own bath states."""
     rng = np.random.default_rng(seed)
-    eps = np.repeat(rng.uniform(-0.3, 0.3, N // 2), 2)[
-        np.r_[0:N:2, 1:N:2]
-    ]  # spin degenerate
+    eps = np.repeat(rng.uniform(-0.3, 0.3, N // 2), 2)[np.r_[0:N:2, 1:N:2]]  # spin degenerate
     H_imp = np.diag(eps).astype(complex)
     n_bath = n_bath_per * N
     v = np.zeros((n_bath, N), dtype=complex)
@@ -91,7 +89,7 @@ def test_without_shell_information_nothing_is_searched():
 
 
 def test_model_hybridization_is_diagonal_for_a_diagonal_model():
-    H_imp, v, H_bath = _diagonal_model()
+    _H_imp, v, H_bath = _diagonal_model()
     hyb = model_hybridization(v, H_bath, np.linspace(-1, 1, 7), 0.05)
     off = hyb - np.einsum("wii->wi", hyb)[:, :, None] * np.eye(N)
     assert np.max(np.abs(off)) == 0

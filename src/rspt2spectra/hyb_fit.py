@@ -23,7 +23,6 @@ import numpy as np
 import scipy as sp
 from scipy.signal import find_peaks, peak_widths
 
-from .fit_options import DEFAULT_HYB_TOL
 from .bath_optimizer import (
     _max_bath_states,
     free_window,
@@ -32,6 +31,7 @@ from .bath_optimizer import (
     get_v_and_eb_varpro_local,
     max_bath_states,
 )
+from .fit_options import DEFAULT_HYB_TOL
 from .symmetries import (
     DEFAULT_SYMMETRY_TOL,
     describe,
@@ -92,10 +92,7 @@ def _print_block_structure(block_structure):
 def _print_symmetries(block_structure, syms):
     """Print the symmetry detected for each inequivalent block."""
     print("Detected symmetries")
-    width = max(
-        len(str(block_structure.blocks[ib]))
-        for ib in block_structure.inequivalent_blocks
-    )
+    width = max(len(str(block_structure.blocks[ib])) for ib in block_structure.inequivalent_blocks)
     for sym, block_i in zip(syms, block_structure.inequivalent_blocks, strict=True):
         print(f"  {block_structure.blocks[block_i]!s:<{width}} : {describe(sym)}")
 
@@ -130,7 +127,7 @@ HYB_WEIGHT_REL_TOL = DEFAULT_HYB_TOL
 
 
 def hybridization_weight(hyb, w, weight_fun=np.ones_like):
-    """The weight of a hybridization function: ``integral of -Im tr hyb(w) * weight_fun(w) dw``.
+    """Return the weight of a hybridization function: ``integral of -Im tr hyb(w) * weight_fun(w) dw``.
 
     ``hyb`` has the frequency first.  This is what the bath-state allocation compares between
     blocks, so a caller deciding which orbitals hybridize should measure with it, on the fit
@@ -245,19 +242,13 @@ def fit_hyb(
                 for ib in block_structure.inequivalent_blocks
             ],
         )
-    mask = (
-        np.logical_and(x_lim[0] <= w, w < x_lim[1])
-        if x_lim is not None
-        else np.ones(len(w), bool)
-    )
+    mask = np.logical_and(x_lim[0] <= w, w < x_lim[1]) if x_lim is not None else np.ones(len(w), bool)
 
     if verbose:
         print(_rule("Hybridization fit"))
         _print_block_structure(block_structure)
 
-    ebs_star = [
-        np.empty((0,), dtype=float) for _ in block_structure.inequivalent_blocks
-    ]
+    ebs_star = [np.empty((0,), dtype=float) for _ in block_structure.inequivalent_blocks]
     vs_star = [
         np.empty(
             (0, len(block_structure.blocks[ib]), len(block_structure.blocks[ib])),
@@ -331,9 +322,7 @@ def fit_hyb(
 
         bath_guess = None
         if ebs_guess is not None:
-            bath_guess = np.unique(
-                np.asarray(ebs_guess[inequivalent_block_i], dtype=float)
-            )
+            bath_guess = np.unique(np.asarray(ebs_guess[inequivalent_block_i], dtype=float))
             if sym.particle_hole:
                 # Only the positive half of a mirrored bath is parametrized; an
                 # unpaired pole at E_F is carried by `sym.zero_pole`, not here.
@@ -426,11 +415,7 @@ def _detect_symmetries(
             ph_data=(w, block_hyb),
         )
         if sym.particle_hole and not optimize_bath_energies:
-            guess = (
-                np.asarray(ebs_guess[len(syms)], dtype=float)
-                if ebs_guess is not None
-                else None
-            )
+            guess = np.asarray(ebs_guess[len(syms)], dtype=float) if ebs_guess is not None else None
             mirrored, zero_pole = _frozen_bath_is_mirrored(guess, delta)
             if not mirrored:
                 sym = _skip_particle_hole(sym, "frozen bath is not mirror symmetric")
@@ -498,9 +483,7 @@ def _frozen_bath_is_mirrored(energies, delta):
         # Nothing but a pole at E_F: there is no pair to mirror, and the gap
         # parametrization has no free energy to work with.
         return False, False
-    rebuilt = np.concatenate(
-        [-half[::-1], np.zeros(1) if zero_pole else np.zeros(0), half]
-    )
+    rebuilt = np.concatenate([-half[::-1], np.zeros(1) if zero_pole else np.zeros(0), half])
     if rebuilt.shape != energies.shape:
         return False, False
     return bool(np.allclose(rebuilt, energies, atol=0.1 * delta)), zero_pole
@@ -599,22 +582,16 @@ def get_state_per_inequivalent_block(
         idx = np.ix_(range(hyb.shape[0]), block, block)
         block_hyb = hyb[idx]
         average_weight_per_inequivalent_block[inequivalent_block_i] = (
-            hybridization_weight(block_hyb, w, weight_fun)
-            * block_multiplicity
-            / len(block)
+            hybridization_weight(block_hyb, w, weight_fun) * block_multiplicity / len(block)
         )
 
     # Negative integrated weight (numerical noise on an essentially empty block)
     # is not real hybridization; clamp it so it neither steals nor gets states.
-    average_weight_per_inequivalent_block = np.clip(
-        average_weight_per_inequivalent_block, 0.0, None
-    )
+    average_weight_per_inequivalent_block = np.clip(average_weight_per_inequivalent_block, 0.0, None)
     hybridizing = average_weight_per_inequivalent_block > (
         rel_tol * np.max(average_weight_per_inequivalent_block, initial=0.0)
     )
-    average_weight_per_inequivalent_block = np.where(
-        hybridizing, average_weight_per_inequivalent_block, 0.0
-    )
+    average_weight_per_inequivalent_block = np.where(hybridizing, average_weight_per_inequivalent_block, 0.0)
     # Weight of each block family (block and copies): average weight per block orbital
     # times the block size.
     block_sizes = np.array([len(blocks[b]) for b in inequivalent_blocks])
@@ -625,9 +602,7 @@ def get_state_per_inequivalent_block(
     # family's share of bath orbitals, divided by its orbital count, is its pole levels.
     pool = bath_states_per_orbital * int(np.sum(orbitals_per_family[hybridizing]))
     if total_weight > 0:
-        states = np.round(
-            pool * family_weight / total_weight / orbitals_per_family
-        ).astype(int)
+        states = np.round(pool * family_weight / total_weight / orbitals_per_family).astype(int)
     else:
         states = np.zeros(n_blocks, dtype=int)
 
@@ -733,9 +708,7 @@ def fit_block(
             optimize_bath_energies=False,
         )
         if comm is not None:
-            bath_energies, v, C, _ = comm.allreduce(
-                (bath_energies, v, C, min_cost), op=_get_v_opt_op()
-            )
+            bath_energies, v, C, _ = comm.allreduce((bath_energies, v, C, min_cost), op=_get_v_opt_op())
         if warm_start_info is not None:
             warm_start_info.update({"status": "frozen", "cost warm": abs(min_cost)})
         if verbose:
@@ -745,9 +718,7 @@ def fit_block(
 
     # Cap the requested count at what reasonably fits in the window (min
     # separation delta), so seeds are built at a feasible size from the start.
-    bath_states_per_orbital = min(
-        bath_states_per_orbital, max_bath_states(w[0], w[-1], delta, sym)
-    )
+    bath_states_per_orbital = min(bath_states_per_orbital, max_bath_states(w[0], w[-1], delta, sym))
     # A mirrored bath only parametrizes its positive half (plus, for an odd
     # count, one unpaired pole at E_F that carries no free energy).  The cap
     # above can change the parity of the count, so re-derive the unpaired pole
@@ -777,9 +748,7 @@ def fit_block(
 
     scores = weight_fun(w[peaks]) * hyb_trace[peaks]
     score_sum = np.sum(scores)
-    normalised_scores = (
-        scores / score_sum if score_sum > 0 else np.ones_like(scores) / len(scores)
-    )
+    normalised_scores = scores / score_sum if score_sum > 0 else np.ones_like(scores) / len(scores)
 
     if verbose:
         _print_peaks(
@@ -834,9 +803,7 @@ def fit_block(
         rng=rng,
     )
     if comm is not None:
-        bath_energies, v, C, min_cost = comm.allreduce(
-            (bath_energies, v, C, min_cost), op=_get_v_opt_op()
-        )
+        bath_energies, v, C, min_cost = comm.allreduce((bath_energies, v, C, min_cost), op=_get_v_opt_op())
 
     status = "cold" if bath_guess is None else "state count changed"
     cost_held = cost_refined = None
@@ -874,9 +841,7 @@ def fit_block(
         )
         cheapest = min(cost for _, _, cost in options)
         limit = np.inf if warm_accept_tol >= 1 else cheapest / (1 - warm_accept_tol)
-        status, (bath_energies, v, C, min_cost), _ = next(
-            option for option in options if option[2] <= limit
-        )
+        status, (bath_energies, v, C, min_cost), _ = next(option for option in options if option[2] <= limit)
     if warm_start_info is not None:
         warm_start_info["status"] = status
         warm_start_info["cost global"] = cost_global

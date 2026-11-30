@@ -69,7 +69,7 @@ def _pairs(m):
 
 
 def _operators_block(operators, n_orb_imp):
-    """The ``operators`` header block: matrices as ``[re, im]`` nests, validated against the impurity size."""
+    """Build the ``operators`` header block: matrices as ``[re, im]`` nests, validated against the impurity size."""
     unknown = set(operators) - set(_OPERATOR_MATRICES) - {"symmetry_ops", "source", "frame"}
     if unknown:
         raise ValueError(f"unknown operator entries {sorted(unknown)}")
@@ -175,19 +175,16 @@ def write_h0_file(
         "n_orb": int(n_orb),
         "index_convention": "impurity-block-first",
         "storage": "full",
-        "impurity_orbitals": {
-            str(k): [int(o) for o in orbs] for k, orbs in impurity_orbitals.items()
-        },
+        "impurity_orbitals": {str(k): [int(o) for o in orbs] for k, orbs in impurity_orbitals.items()},
         "drop_tolerance": float(drop_tolerance),
     }
     if rot_to_spherical is not None:
         rot = np.asarray(rot_to_spherical, dtype=complex)
-        header["rot_to_spherical"] = [
-            [[float(v.real), float(v.imag)] for v in row] for row in rot
-        ]
+        header["rot_to_spherical"] = [[[float(v.real), float(v.imag)] for v in row] for row in rot]
     if operators:
-        header["operators"] = _operators_block(operators, n_orb_imp=len(
-            [o for orbs in impurity_orbitals.values() for o in orbs]))
+        header["operators"] = _operators_block(
+            operators, n_orb_imp=len([o for orbs in impurity_orbitals.values() for o in orbs])
+        )
     if spin_ordering is not None:
         header["required_features"].append("spin_ordering")
         header["spin_ordering"] = spin_ordering

@@ -5,6 +5,7 @@ import pytest
 
 from rspt2spectra.readfile import parse_matrices, parse_observables
 from rspt2spectra.rspt_basis import cluster_rotation, spherical_operators
+from rspt2spectra.scripts.build_h0 import _read_operators
 
 REAL_RUN = Path("/home/johan/Programming/impmod_tests/superlattice/LMO_stressed_bulk/observables")
 
@@ -20,12 +21,23 @@ def test_the_dump_is_parsed_per_cluster_including_both_dipole_groups(tmp_path):
     rng = np.random.default_rng(0)
     m = {k: rng.normal(size=(3, 3)) + 1j * rng.normal(size=(3, 3)) for k in "abcdefghijk"}
     text = " Observables for cluster ID Mn5\n"
-    for title, key in [("Lz: (ml)", "a"), ("Sz: (ms)", "b"), ("S_spinaxis: (msaxis)", "c"), ("L^+: (mlp)", "d"),
-                       ("S^+: (msp)", "e")]:
+    for title, key in [
+        ("Lz: (ml)", "a"),
+        ("Sz: (ms)", "b"),
+        ("S_spinaxis: (msaxis)", "c"),
+        ("L^+: (mlp)", "d"),
+        ("S^+: (msp)", "e"),
+    ]:
         text += _dump(title, m[key])
     text += " Extra observables:\n"
-    for title, key in [("(Dipole) Dx", "f"), ("        Dy", "g"), ("        Dz", "h"),
-                       ("(Dipole) Dp", "i"), ("        Dm", "j"), ("        Dz", "k")]:
+    for title, key in [
+        ("(Dipole) Dx", "f"),
+        ("        Dy", "g"),
+        ("        Dz", "h"),
+        ("(Dipole) Dp", "i"),
+        ("        Dm", "j"),
+        ("        Dz", "k"),
+    ]:
         text += _dump(title, m[key])
     text += " Observables for cluster ID Other\n" + _dump("Lz: (ml)", m["a"])
     (tmp_path / "out").write_text(text)
@@ -59,12 +71,13 @@ def test_rotating_rspts_cubic_harmonic_dump_with_the_hamiltonian_rotation_gives_
 
 def test_a_ragged_or_incomplete_dump_is_an_error_not_a_silent_misread(tmp_path):
     good = _dump("Lz: (ml)", np.eye(2))
-    (tmp_path / "out").write_text(" Observables for cluster ID A\n" + good.replace("   1.00000000   0.00000000", "   1.00000000", 1))
+    ragged = good.replace("   1.00000000   0.00000000", "   1.00000000", 1)
+    (tmp_path / "out").write_text(" Observables for cluster ID A\n" + ragged)
     with pytest.raises(ValueError, match="square"):
         parse_observables(prefix=str(tmp_path))
     two = " Observables for cluster ID A\n" + _dump("(Dipole) Dx", np.eye(2)) + _dump("Dy", np.eye(2))
     (tmp_path / "out").write_text(two + " Observables for cluster ID B\n")
-    with pytest.raises(ValueError, match="3 components|expected 3"):
+    with pytest.raises(ValueError, match=r"3 components|expected 3"):
         parse_observables(prefix=str(tmp_path))
 
 
@@ -72,8 +85,6 @@ def test_a_ragged_or_incomplete_dump_is_an_error_not_a_silent_misread(tmp_path):
 def test_a_dipole_without_a_core_valence_block_is_not_written(tmp_path, shells, kept):
     """RSPt's Dxyz of a d-only cluster is the valence-valence optical matrix: no XAS transition, so build_h0
     leaves it out and impurityModel falls back to its Gaunt dipole."""
-    from rspt2spectra.scripts.build_h0 import _read_operators
-
     n = sum(2 * (2 * l + 1) for l, _ in shells)
     rng = np.random.default_rng(1)
     text = " Observables for cluster ID A\n" + _dump("Lz: (ml)", np.eye(n)) + " Extra observables:\n"

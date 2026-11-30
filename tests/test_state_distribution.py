@@ -1,7 +1,8 @@
 """A core shell with no hybridization must not enlarge the bath pool of the valence shell."""
 
-import numpy as np
 from types import SimpleNamespace
+
+import numpy as np
 
 from rspt2spectra.hyb_fit import HYB_WEIGHT_REL_TOL, get_state_per_inequivalent_block, hybridization_weight
 

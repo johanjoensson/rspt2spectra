@@ -80,9 +80,7 @@ class FitOptions:
     def __post_init__(self):
         """Refuse values and combinations the fit cannot honour."""
         if self.bath_geometry not in BATH_GEOMETRIES:
-            raise ValueError(
-                f"bath_geometry must be one of {', '.join(BATH_GEOMETRIES)}, got {self.bath_geometry!r}"
-            )
+            raise ValueError(f"bath_geometry must be one of {', '.join(BATH_GEOMETRIES)}, got {self.bath_geometry!r}")
         if self.weight_function not in weight_functions:
             raise ValueError(
                 f"weight_function must be one of {', '.join(weight_functions)}, got {self.weight_function!r}"
@@ -95,21 +93,13 @@ class FitOptions:
                 "iteration's bath energies, a cold fit ignores them."
             )
         if not np.isfinite(self.symm_prec) or self.symm_prec < 0:
-            raise ValueError(
-                f"symm_prec must be a finite number that is not negative, got {self.symm_prec!r}"
-            )
+            raise ValueError(f"symm_prec must be a finite number that is not negative, got {self.symm_prec!r}")
         if not np.isfinite(self.hyb_tol) or not 0 <= self.hyb_tol < 1:
-            raise ValueError(
-                f"hyb_tol must be at least 0 and below 1, got {self.hyb_tol!r}"
-            )
+            raise ValueError(f"hyb_tol must be at least 0 and below 1, got {self.hyb_tol!r}")
         if self.ed_basis not in ED_BASIS_MODES:
-            raise ValueError(
-                f"ed_basis must be one of {', '.join(ED_BASIS_MODES)}, got {self.ed_basis!r}"
-            )
+            raise ValueError(f"ed_basis must be one of {', '.join(ED_BASIS_MODES)}, got {self.ed_basis!r}")
         if np.isnan(self.u_densify) or self.u_densify < 1:
-            raise ValueError(
-                f"u_densify must be at least 1 (or inf), got {self.u_densify!r}"
-            )
+            raise ValueError(f"u_densify must be at least 1 (or inf), got {self.u_densify!r}")
 
     @property
     def fit_u_budget(self):
@@ -159,9 +149,7 @@ def _number(option, token):
 def _word(choices):
     def read(option, token):
         if token.lower() not in choices:
-            raise ValueError(
-                f"'{option}' must be one of {', '.join(choices)}, got {token!r}"
-            )
+            raise ValueError(f"'{option}' must be one of {', '.join(choices)}, got {token!r}")
         return token.lower()
 
     return read

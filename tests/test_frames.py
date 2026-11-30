@@ -26,9 +26,7 @@ def _herm(n):
 
 def _spin_diagonal(l):
     n = 2 * l + 1
-    return np.kron(np.diag([1.0, 0.0]), _herm(n)) + np.kron(
-        np.diag([0.0, 1.0]), _herm(n)
-    )
+    return np.kron(np.diag([1.0, 0.0]), _herm(n)) + np.kron(np.diag([0.0, 1.0]), _herm(n))
 
 
 def _n_blocks(A, tol=1e-9):
@@ -158,9 +156,7 @@ def test_refinement_polishes_a_perturbed_frame_to_exact_blocks():
 
 
 def test_capped_partition_respects_the_size_cap():
-    c = np.array(
-        [[0, 5, 1, 0], [5, 0, 0, 0.5], [1, 0, 0, 4], [0, 0.5, 4, 0]], dtype=float
-    )
+    c = np.array([[0, 5, 1, 0], [5, 0, 0, 0.5], [1, 0, 0, 4], [0, 0.5, 4, 0]], dtype=float)
     labels = F.capped_partition(c, 2)
     assert np.bincount(labels).max() == 2
     assert labels[0] == labels[1] and labels[2] == labels[3] and labels[0] != labels[2]

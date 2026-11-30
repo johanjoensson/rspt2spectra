@@ -70,9 +70,7 @@ def _in_frame(hyb, U):
 
 def _invariants(eb, v, C, cost, U):
     sv = np.linalg.svd(v.reshape(-1, v.shape[-1]), compute_uv=False)
-    model = (
-        U[None] @ _model(eb, v, C) @ np.conj(U.T)[None]
-    )  # back in the reference basis
+    model = U[None] @ _model(eb, v, C) @ np.conj(U.T)[None]  # back in the reference basis
     return np.sort(eb), sv, model, cost
 
 
