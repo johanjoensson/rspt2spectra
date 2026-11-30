@@ -60,7 +60,7 @@ BLOCK_EQUIVALENCE_TOL = 1e-6
 #: even where the partition does not change.
 BLOCKING_VERSION = (
     "joint-jacobi-v3;h-weight=0.1;h-scale=max(spread,min-broadening);u-aware-zyz-blockiness-v4;"
-    "constellation-frames-lm-v1"
+    "constellation-frames-lm-v1;bath-pool-per-orbital"
 )
 
 

@@ -51,7 +51,7 @@ def test_a_core_shell_at_two_percent_gets_no_bath_at_the_default_tolerance():
     hyb = _hyb([1.0, 0.8, 0.02], w)
     states = get_state_per_inequivalent_block(bs, 5, hyb, w, np.ones_like, delta=0.1)
     assert states[2] == 0
-    assert states[0] + states[1] == 10, "the pool is nBaths times the hybridizing blocks only"
+    assert states[0] + states[1] == 10, "the pool is nBaths times the orbitals of the hybridizing blocks only"
     loose = get_state_per_inequivalent_block(bs, 5, hyb, w, np.ones_like, delta=0.1, rel_tol=1e-3)
     assert loose[2] >= 1
 
@@ -61,3 +61,37 @@ def test_hybridization_weight_is_what_the_allocation_compares():
     hyb = _hyb([1.0, 3.0], w)
     assert np.isclose(hybridization_weight(hyb, w), 0.5 * 4.0 * 10.0)
     assert np.isclose(hybridization_weight(hyb, w, lambda x: np.where(x < 0, 1.0, 0.0)), 0.5 * 4.0 * 5.0, rtol=2e-2)
+
+
+def test_the_bath_size_does_not_depend_on_the_partition():
+    """Equal weight per orbital: one 4-orbital block or four 1-orbital blocks, the same bath."""
+    w = np.linspace(-5, 5, 201)
+    hyb = _hyb([1.0, 1.0, 1.0, 1.0], w)
+    fine = get_state_per_inequivalent_block(_structure(4), 2, hyb, w, np.ones_like, delta=0.1)
+    coarse = SimpleNamespace(
+        blocks=[[0, 1, 2, 3]],
+        identical_blocks=[[0]],
+        transposed_blocks=[[]],
+        particle_hole_blocks=[[]],
+        particle_hole_transposed_blocks=[[]],
+        inequivalent_blocks=[0],
+    )
+    one = get_state_per_inequivalent_block(coarse, 2, hyb, w, np.ones_like, delta=0.1)
+    np.testing.assert_array_equal(fine, [2, 2, 2, 2])
+    np.testing.assert_array_equal(one, [2])
+    assert fine.sum() * 1 == one.sum() * 4 == 8, "bath orbitals: levels times block size"
+
+
+def test_equivalent_copies_share_the_pool_of_their_orbitals():
+    """Two identical 2-orbital blocks fitted once: B levels for the family, not 2B."""
+    w = np.linspace(-5, 5, 201)
+    bs = SimpleNamespace(
+        blocks=[[0, 1], [2, 3]],
+        identical_blocks=[[0, 1], [0, 1]],
+        transposed_blocks=[[], []],
+        particle_hole_blocks=[[], []],
+        particle_hole_transposed_blocks=[[], []],
+        inequivalent_blocks=[0],
+    )
+    states = get_state_per_inequivalent_block(bs, 3, _hyb([1.0, 1.0, 1.0, 1.0], w), w, np.ones_like, delta=0.1)
+    np.testing.assert_array_equal(states, [3])

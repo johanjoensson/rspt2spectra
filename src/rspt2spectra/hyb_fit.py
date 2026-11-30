@@ -171,7 +171,7 @@ def fit_hyb(
     hyb : (M, n_orb, n_orb) np.ndarray
         Hybridization function, in the (block-diagonalized) fitting basis.
     bath_states_per_orbital : int
-        Average number of bath states per block; distributed over the blocks
+        Average number of bath orbitals per impurity orbital; distributed over the blocks
         by `get_state_per_inequivalent_block`.
     block_structure : BlockStructure
         Block partition of the hybridization function.
@@ -548,10 +548,14 @@ def get_state_per_inequivalent_block(
 ):
     """Distribute a pool of bath states across the inequivalent blocks.
 
-    The user parameter ``bath_states_per_orbital`` (B) is treated as an average
-    "bath states per block": the total pool is ``B * n_blocks``, shared between
-    the blocks in proportion to their hybridization strength so blocks with
-    strong hybridization get more states.  Two guards make the split sensible:
+    The user parameter ``bath_states_per_orbital`` (B) is the average number of bath
+    orbitals per hybridizing impurity orbital: the pool is ``B * n_orbitals`` bath
+    orbitals, shared between the blocks in proportion to their hybridization weight
+    (equivalent copies included).  A pole level of an n-orbital block costs n bath
+    orbitals, so a block's share is divided by its size to give its number of pole
+    levels.  The bath size therefore does not depend on how finely the orbitals are
+    partitioned: with equal weight per orbital every block gets ``B`` pole levels,
+    whatever its size.  Two guards make the split sensible:
 
     * **Coverage.** Every block that hybridizes at all gets at least one pole
       level, so a weak block is never silently dropped by the weighting/rounding.
@@ -564,13 +568,13 @@ def get_state_per_inequivalent_block(
       the positive half of its bath, so its cap is set by the half-window.
 
     Only blocks whose weight exceeds ``rel_tol`` times the largest one count as hybridizing
-    (see :data:`HYB_WEIGHT_REL_TOL`); the pool is ``B`` times their number.
+    (see :data:`HYB_WEIGHT_REL_TOL`); the pool is ``B`` times the number of their orbitals.
 
     ``syms`` are the per-block symmetries from `_detect_symmetries`; passing
     ``None`` caps every block as if it were unconstrained.
 
-    The result is a rough guide -- coverage and cap mean the counts need not sum
-    exactly to ``B * n_blocks``.  Blocks with no hybridization weight get zero.
+    The result is a rough guide -- rounding, coverage and cap mean the bath need not
+    have exactly ``B * n_orbitals`` orbitals.  Blocks with no hybridization weight get zero.
     """
     blocks = block_structure.blocks
     identical_blocks = block_structure.identical_blocks
@@ -581,6 +585,8 @@ def get_state_per_inequivalent_block(
 
     n_blocks = len(inequivalent_blocks)
     average_weight_per_inequivalent_block = np.zeros((n_blocks,), dtype=float)
+    # orbitals of each inequivalent block and of its equivalent copies together
+    orbitals_per_family = np.zeros((n_blocks,), dtype=int)
     for inequivalent_block_i, block_i in enumerate(inequivalent_blocks):
         block = blocks[block_i]
         block_multiplicity = (
@@ -589,6 +595,7 @@ def get_state_per_inequivalent_block(
             + len(particle_hole_blocks[block_i])
             + len(particle_hole_and_transpose_blocks[block_i])
         )
+        orbitals_per_family[inequivalent_block_i] = len(block) * block_multiplicity
         idx = np.ix_(range(hyb.shape[0]), block, block)
         block_hyb = hyb[idx]
         average_weight_per_inequivalent_block[inequivalent_block_i] = (
@@ -608,13 +615,18 @@ def get_state_per_inequivalent_block(
     average_weight_per_inequivalent_block = np.where(
         hybridizing, average_weight_per_inequivalent_block, 0.0
     )
-    total_weight = np.sum(average_weight_per_inequivalent_block)
+    # Weight of each block family (block and copies): average weight per block orbital
+    # times the block size.
+    block_sizes = np.array([len(blocks[b]) for b in inequivalent_blocks])
+    family_weight = average_weight_per_inequivalent_block * block_sizes
+    total_weight = np.sum(family_weight)
 
-    # Pool of B states per hybridizing block, shared out by hybridization strength.
-    pool = bath_states_per_orbital * int(np.sum(hybridizing))
+    # Pool of B bath orbitals per hybridizing impurity orbital, shared out by weight; a
+    # family's share of bath orbitals, divided by its orbital count, is its pole levels.
+    pool = bath_states_per_orbital * int(np.sum(orbitals_per_family[hybridizing]))
     if total_weight > 0:
         states = np.round(
-            pool * average_weight_per_inequivalent_block / total_weight
+            pool * family_weight / total_weight / orbitals_per_family
         ).astype(int)
     else:
         states = np.zeros(n_blocks, dtype=int)

@@ -539,16 +539,16 @@ def _diag_hyb(w, imag_per_orbital):
 
 
 def test_state_distribution_prioritizes_strong_hybridization():
-    # Pool = B * n_blocks, split by hybridization weight. Block 0 (1 orbital,
-    # -Im=6) vs block 1 (3 orbitals, -Im=1 each): weights 6 vs 3.
+    # Pool = B * n_orbitals bath orbitals, split by hybridization weight. Block 0
+    # (1 orbital, -Im=6) vs block 1 (3 orbitals, -Im=1 each): weights 6 vs 3.
     w = np.linspace(-5.0, 5.0, 201)
     bs = _fake_block_structure([[0], [1, 2, 3]])
     hyb = _diag_hyb(w, [6.0, 1.0, 1.0, 1.0])
     states = get_state_per_inequivalent_block(bs, 4, hyb, w, np.ones_like, delta=0.5)
-    # pool = 4*2 = 8; shares 6/7 and 1/7 -> round(6.857143)=7, round(1.142857)=1,
-    # which already meets the floor of one pole level
+    # pool = 4*4 = 16 bath orbitals; shares 2/3 and 1/3 -> 10.67 orbitals = 11 levels of
+    # the 1-orbital block, 5.33 orbitals = round(1.78) = 2 levels of the 3-orbital block
     # (a pole level of the 3-orbital block is a full-rank residue = 3 bath orbitals)
-    assert list(states) == [7, 1]
+    assert list(states) == [11, 2]
 
 
 def test_state_distribution_coverage_and_cap():
