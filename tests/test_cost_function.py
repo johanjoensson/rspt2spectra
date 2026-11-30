@@ -484,6 +484,8 @@ def test_fit_enforces_min_separation_no_merge():
         regularization=None,
         weight_function=np.ones_like,
         sym=trivial_symmetry(hyb_syn.shape[1]),
+        # Seed basin hopping too: unseeded, about 1 in 15 runs misses a pole.
+        rng=np.random.default_rng(0),
     )
 
     gaps = np.diff(np.sort(eb_final))
@@ -595,6 +597,7 @@ def test_fit_caps_states_to_window_without_failing():
         regularization=None,
         weight_function=lambda x: 1.0 / (1.0 + x**2),
         sym=trivial_symmetry(hyb_syn.shape[1]),
+        rng=np.random.default_rng(0),
     )
     assert eb_final.shape[0] <= n_max
     # Edge-packed fit: top state sits at w_max up to the SLSQP constraint tolerance.
