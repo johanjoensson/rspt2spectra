@@ -60,12 +60,13 @@ def test_cold_refit_jumps_basin_across_a_near_tie(previous):
     assert np.max(np.abs(np.sort(eb) - np.sort(previous))) > 0.5
 
 
-def test_warm_refit_holds_the_basin_across_a_near_tie(previous):
+def test_warm_refit_stays_in_the_basin_across_a_near_tie(previous):
     eb, info = _fit(1.002, bath_guess=previous)
-    assert info["status"] == "held"
-    np.testing.assert_allclose(np.sort(eb), np.sort(previous), atol=1e-12)
+    assert info["status"] == "refined"
+    # Refined in place: the energies relax a little but stay in the previous basin.
+    np.testing.assert_allclose(np.sort(eb), np.sort(previous), atol=1e-3)
     # What was given up is within the margin.
-    assert info["cost held"] <= min(info["cost refined"], info["cost global"]) / (1 - 0.05)
+    assert info["cost refined"] <= min(info["cost held"], info["cost global"]) / (1 - 0.05)
 
 
 def test_a_clearly_better_minimum_replaces_the_warm_fit(previous):
@@ -76,22 +77,42 @@ def test_a_clearly_better_minimum_replaces_the_warm_fit(previous):
     np.testing.assert_allclose(np.sort(eb), np.sort(cold), atol=1e-6)
 
 
-@pytest.mark.parametrize(("tol", "s", "status"), [(0.0, 1.002, "replaced"), (1.0, 1.3, "held")])
+@pytest.mark.parametrize(("tol", "s", "status"), [(0.0, 1.002, "replaced"), (1.0, 1.3, "refined")])
 def test_the_margin_decides(previous, tol, s, status):
-    # tol=0: the cheapest candidate wins. tol=1: the previous energies are never moved.
-    _, info = _fit(s, bath_guess=previous, warm_accept_tol=tol)
+    # tol=0: the cheapest candidate wins. tol=1: the previous basin is never left.
+    eb, info = _fit(s, bath_guess=previous, warm_accept_tol=tol)
     assert info["status"] == status
+    if tol == 1.0:
+        np.testing.assert_allclose(np.sort(eb), np.sort(previous), atol=1e-2)
 
 
-def test_held_keeps_the_energies_where_the_refinement_would_move_them(previous):
-    # A flat valley: the refined minimum drifts with the hybridization, the margin holds the bath.
-    eb_held, info = _fit(1.02, bath_guess=previous, warm_accept_tol=0.5)
-    assert info["status"] == "held"
-    np.testing.assert_allclose(np.sort(eb_held), np.sort(previous), atol=1e-12)
-    _eb_moved, info_moved = _fit(1.02, bath_guess=previous, warm_accept_tol=0.0)
-    assert info_moved["cost held"] == pytest.approx(info["cost held"])
-    # The held cost is the cost of the same objective the other candidates are priced with.
-    assert info["cost held"] >= min(info["cost refined"], info["cost global"]) - 1e-12
+def _shifted_peaks(shift):
+    """Three equal peaks moved rigidly by ``shift``: what a moving chemical potential does to Delta."""
+    return get_hyb(Z, np.array([-2.0, -1.2, -0.4]) + shift, np.full((3, 1), 0.7))
+
+
+def test_the_bath_follows_a_rigid_shift_of_the_hybridization():
+    # Energies are measured from mu, so a mu step shifts Delta rigidly.  Holding the previous
+    # energies would leave the bath behind (within a wide margin the held cost still qualifies,
+    # so a held-first rule keeps them); the refined candidate moves with the shift.
+    shift = 0.02
+    fit_kwargs = dict(gamma=0.0, sym=SYM, comm=None, verbose=False, weight_fun=np.ones_like)
+    before, _, _ = fit_block(_shifted_peaks(0.0), W, DELTA, 2, **fit_kwargs)
+    info = {}
+    after, _, _ = fit_block(
+        _shifted_peaks(shift),
+        W,
+        DELTA,
+        2,
+        bath_guess=before,
+        warm_accept_tol=0.25,
+        warm_start_info=info,
+        **fit_kwargs,
+    )
+    assert info["status"] == "refined"
+    # Held would qualify under this margin: only the order makes the bath move.
+    assert info["cost held"] <= min(info["cost refined"], info["cost global"]) / (1 - 0.25)
+    np.testing.assert_allclose(np.sort(after), np.sort(before) + shift, atol=1e-4)
 
 
 def test_a_guess_with_another_state_count_only_seeds_the_global_fit(previous):
@@ -118,5 +139,5 @@ def test_fit_hyb_reports_one_outcome_per_inequivalent_block(previous):
         warm_start_info=info,
     )
     assert len(info) == len(bs.inequivalent_blocks) == 1
-    assert info[0]["status"] == "held"
-    np.testing.assert_allclose(np.sort(ebs[0]), np.sort(previous), atol=1e-12)
+    assert info[0]["status"] == "refined"
+    np.testing.assert_allclose(np.sort(ebs[0]), np.sort(previous), atol=1e-3)

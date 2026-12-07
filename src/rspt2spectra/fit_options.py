@@ -55,8 +55,8 @@ class FitOptions:
     freeze_bath_energies: bool = False
     #: Seed the fit with the previous fit's bath energies.
     warm_start: bool = True
-    #: The previous bath energies are kept unless a refinement or a global search beats their cost
-    #: by more than this relative margin (1 never moves them).
+    #: The bath stays in the previous fit's basin (refined locally) unless a global search beats it
+    #: by more than this relative margin (1 never leaves the basin).
     warm_tol: float = 0.05
     #: Tikhonov regularisation of the hopping amplitudes.
     gamma: float = 0.01

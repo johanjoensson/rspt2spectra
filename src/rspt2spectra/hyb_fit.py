@@ -39,8 +39,8 @@ from .symmetries import (
     trivial_symmetry,
 )
 
-# Default warm-start hysteresis for `fit_block`: the previous bath energies are kept, and the
-# bath moved only by a refinement or a global minimum at least this much (relatively) cheaper.
+# Default warm-start hysteresis for `fit_block`: the bath stays in the previous basin (refined
+# locally) and jumps to the global minimum only if that is at least this much (relatively) cheaper.
 DEFAULT_WARM_ACCEPT_TOL = 0.05
 
 _LINE_WIDTH = 72
@@ -200,10 +200,10 @@ def fit_hyb(
         Relative tolerance for accepting a symmetry; see
         :data:`rspt2spectra.symmetries.DEFAULT_SYMMETRY_TOL`.
     warm_accept_tol : float, default DEFAULT_WARM_ACCEPT_TOL
-        Warm-start hysteresis. ``ebs_guess`` itself is kept unless a local refinement
-        or the global search finds a cost lower by more than this relative margin, so
-        that a slowly changing hybridization does not make the bath move or jump
-        between near-degenerate minima. See :func:`fit_block`.
+        Warm-start hysteresis. The bath stays in the basin of ``ebs_guess`` (refined
+        locally, so it follows a slowly changing hybridization) unless the global search
+        finds a cost lower by more than this relative margin, so that the bath does not
+        jump between near-degenerate minima. See :func:`fit_block`.
     warm_start_info : list, optional
         When given, one dict per inequivalent block is appended, in block order,
         describing the warm-start outcome (see :func:`fit_block`).
@@ -649,10 +649,14 @@ def fit_block(
 
     Warm start: with ``bath_guess`` given (e.g. the previous iteration's fit) and
     ``optimize_bath_energies`` on, two more candidates are priced next to the global
-    search: the guess itself ("held": energies unchanged, hoppings re-solved) and the guess
-    refined *locally* ("refined").  The first of held, refined and global whose cost is within
-    the relative margin ``warm_accept_tol`` of the cheapest one is returned, so the bath moves
-    only for an improvement larger than the margin (``warm_accept_tol = 1`` never moves it).
+    search: the guess refined *locally* ("refined": the same basin, energies free to relax)
+    and the guess itself ("held": energies unchanged, hoppings re-solved).  The first of
+    refined, held and global whose cost is within the relative margin ``warm_accept_tol`` of
+    the cheapest one is returned, so the bath leaves its basin only for an improvement larger
+    than the margin (``warm_accept_tol = 1`` never leaves it).  The energies themselves are
+    not pinned: refined is preferred over held so that the bath follows a continuously
+    drifting hybridization (e.g. a moving chemical potential) instead of falling behind it.
+    To pin the energies, freeze them (``optimize_bath_energies=False``).
     All three costs are the cost of the final polish, so they are comparable. Without this hysteresis the global
     minimum flips between near-degenerate basins as the hybridization drifts from
     one iteration to the next, and the bath -- and with it the self-energy -- jumps.
@@ -831,12 +835,17 @@ def fit_block(
             candidates = comm.bcast(candidates, root=0)
         held, refined = candidates
         cost_held, cost_refined = abs(held[-1]), abs(refined[-1])
-        # The first candidate within the margin of the cheapest wins, in order of how little
-        # it moves the bath: the previous energies themselves, the same basin refined, the
-        # global minimum.  warm_accept_tol = 1 never moves the energies.
+        # The first candidate within the margin of the cheapest wins.  The previous basin
+        # refined comes first: it follows a hybridization that drifts continuously (as it does
+        # whenever the chemical potential moves, since energies are measured from it) without
+        # jumping basins.  Exactly held energies are only a fallback for a refinement that came
+        # out worse; pinning them would leave the bath behind while the rest of the impurity
+        # model moves with mu, and the DMFT loop could then have no fixed point.  The global
+        # minimum replaces the bath only when it beats both by more than the margin, so
+        # warm_accept_tol = 1 never leaves the previous basin.
         options = (
-            ("held", held, cost_held),
             ("refined", refined, cost_refined),
+            ("held", held, cost_held),
             ("replaced", (bath_energies, v, C, min_cost), cost_global),
         )
         cheapest = min(cost for _, _, cost in options)

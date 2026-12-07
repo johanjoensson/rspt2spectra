@@ -570,8 +570,8 @@ def fit_bath(
     previous_energies : list of np.ndarray, optional
         The previous fit's bath energies per inequivalent block.  With
         ``options.freeze_bath_energies`` they are held fixed and only the hoppings are re-solved;
-        otherwise the fit keeps them unless a refinement or a global search beats their
-        cost by more than ``options.warm_tol``.
+        otherwise the fit refines them locally (staying in their basin) unless a global
+        search beats that by more than ``options.warm_tol``.
     verbose : bool
         Print the fitted levels.
     comm : mpi4py communicator, optional
