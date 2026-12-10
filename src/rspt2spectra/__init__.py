@@ -17,6 +17,6 @@ except PackageNotFoundError:  # pragma: no cover - package not installed
 
 #: Bumped when a consumer of this package has to change with it (an interface it calls changes
 #: meaning).  Consumers compare against the number they were written for and say how to rebuild.
-API_VERSION = 1
+API_VERSION = 2
 
 from .fit_options import FitOptions, parse_fit_tokens  # noqa: E402,F401

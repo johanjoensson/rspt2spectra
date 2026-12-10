@@ -28,11 +28,27 @@ DEFAULT_U_DENSIFY = 2.0
 #: next to a valence shell (Ni 2p next to 3d in NiO) sits at about 1-2% of it.
 DEFAULT_HYB_TOL = 5e-2
 
-#: Where the impurity problem is solved: ``separate`` (the default) chooses the fitting basis for the
-#: finest block partition without a Coulomb budget and then an ED basis on the fitted model within
-#: ``u_densify`` (:mod:`rspt2spectra.ed_basis`); ``fit`` solves in the fitting basis, which then
-#: carries the budget itself (the behaviour before Dec 2026).
-ED_BASIS_MODES = ("separate", "fit")
+#: Where the impurity problem is solved.  The fitting basis is chosen for the finest block partition
+#: without a Coulomb budget; then ``measured`` (the default) lets the caller score the candidate ED
+#: bases of :func:`rspt2spectra.ed_basis.ed_basis_candidates` by what they cost its solver (the
+#: interface runs impurityModel's ground-state probe) and pick the cheapest; ``separate`` picks one by
+#: the proxy key of :func:`rspt2spectra.ed_basis.choose_ed_basis` (block partition within
+#: ``u_densify``), without measuring; ``fit`` solves in the fitting basis, which then carries the
+#: budget itself (the behaviour before Dec 2026).  A caller that cannot measure treats ``measured`` as
+#: ``separate``.
+ED_BASIS_MODES = ("measured", "separate", "fit")
+
+#: The default ``u_ceiling``: under ``ed_basis measured`` no candidate may make the Coulomb tensor
+#: more than this many times denser than the caller's (a dense generic rotation is ~7x).
+DEFAULT_U_CEILING = 4.0
+
+#: The default ``ed_probe_dets``: the larger determinant cap of the ground-state probe that scores
+#: each candidate ED basis (the smaller runs at a quarter of it).
+DEFAULT_ED_PROBE_DETS = 10_000
+
+#: The default ``ed_switch_margin``: under ``ed_basis measured`` the previous iteration's ED basis is
+#: kept unless another candidate is cheaper by more than this relative margin.
+DEFAULT_ED_SWITCH_MARGIN = 0.1
 
 #: Bath geometries :func:`rspt2spectra.edchain.build_H_bath_v` can build.
 BATH_GEOMETRIES = ("star", "chain", "linked_chain", "peeled_linked_chain")
@@ -75,7 +91,13 @@ class FitOptions:
     #: block's get no bath states and do not enlarge the pool; ``0`` covers any positive weight.
     hyb_tol: float = DEFAULT_HYB_TOL
     #: One of :data:`ED_BASIS_MODES`.
-    ed_basis: str = "separate"
+    ed_basis: str = "measured"
+    #: ``ed_basis measured``: the Coulomb-term ceiling of a candidate, relative to the caller's tensor.
+    u_ceiling: float = DEFAULT_U_CEILING
+    #: ``ed_basis measured``: the ground-state probe's larger determinant cap.
+    ed_probe_dets: int = DEFAULT_ED_PROBE_DETS
+    #: ``ed_basis measured``: keep the previous ED basis unless another is cheaper by this margin.
+    ed_switch_margin: float = DEFAULT_ED_SWITCH_MARGIN
 
     def __post_init__(self):
         """Refuse values and combinations the fit cannot honour."""
@@ -100,6 +122,12 @@ class FitOptions:
             raise ValueError(f"ed_basis must be one of {', '.join(ED_BASIS_MODES)}, got {self.ed_basis!r}")
         if np.isnan(self.u_densify) or self.u_densify < 1:
             raise ValueError(f"u_densify must be at least 1 (or inf), got {self.u_densify!r}")
+        if np.isnan(self.u_ceiling) or self.u_ceiling < 1:
+            raise ValueError(f"u_ceiling must be at least 1 (or inf), got {self.u_ceiling!r}")
+        if int(self.ed_probe_dets) != self.ed_probe_dets or self.ed_probe_dets < 100:
+            raise ValueError(f"ed_probe_dets must be a whole number of at least 100, got {self.ed_probe_dets!r}")
+        if not np.isfinite(self.ed_switch_margin) or not 0 <= self.ed_switch_margin < 1:
+            raise ValueError(f"ed_switch_margin must be at least 0 and below 1, got {self.ed_switch_margin!r}")
 
     @property
     def fit_u_budget(self):
@@ -135,6 +163,9 @@ _LABELS = (
     ("u_densify", "Max. Coulomb densification"),
     ("hyb_tol", "Min. hybridization weight (rel.)"),
     ("ed_basis", "ED basis"),
+    ("u_ceiling", "ED basis Coulomb ceiling (measured)"),
+    ("ed_probe_dets", "ED basis probe determinants"),
+    ("ed_switch_margin", "ED basis switch margin"),
 )
 
 
@@ -166,6 +197,9 @@ _VALUED = {
     "u_densify": ("u_densify", _number),
     "hyb_tol": ("hyb_tol", _number),
     "ed_basis": ("ed_basis", _word(ED_BASIS_MODES)),
+    "u_ceiling": ("u_ceiling", _number),
+    "ed_probe_dets": ("ed_probe_dets", lambda option, token: int(_number(option, token))),
+    "ed_switch_margin": ("ed_switch_margin", _number),
 }
 
 #: Tokens that set a flag.

@@ -12,6 +12,10 @@ merge; the cost key below sees that, so such a rotation only wins when the fitti
 too expensive in Coulomb terms.  The Coulomb budget ``max_u_densify`` is counted against RSPt's
 native tensor and applies here only (the fit has none), so budgets never compound.
 
+:func:`ed_basis_candidates` returns the short list a caller that *measures* the solver's cost compares
+(the interface scores them with impurityModel's ground-state probe); :func:`choose_ed_basis` picks by
+the proxy key below without measuring.
+
 Candidates: ``R = I``; the rigid rotations of the named orbital shapes
 (:func:`rspt2spectra.fit_basis._tier1_candidates`, for a single complete shell) fitted to the
 model's hybridization and impurity Hamiltonian; and the Jacobi rotation restricted to the budget,
@@ -77,6 +81,145 @@ def _off_weight(H):
     return float(np.sum(np.abs(H) ** 2) - np.sum(np.abs(np.diag(H)) ** 2))
 
 
+def _budget(max_u_densify, n_ref, n):
+    if max_u_densify is None or not np.isfinite(max_u_densify) or max_u_densify * n_ref >= n**4:
+        return n**4
+    return max(int(np.floor(max_u_densify * n_ref * (1 + 1e-12) + 1e-9)), n_ref)
+
+
+def _evaluate(label, R, H_imp, v, H_bath, u4, budget):
+    Hi = np.conj(R.T) @ H_imp @ R
+    blocks, sizes = solver_blocks(Hi, v @ R, H_bath)
+    terms = count_u_terms(_rotate_u4(u4, R))
+    return {
+        "shape": label,
+        "R": R,
+        "blocks": [[int(i) for i in b] for b in blocks],
+        "sizes": sorted(sizes, reverse=True),
+        "key": _partition_key(sizes),
+        "terms": terms,
+        "within": terms <= budget,
+        "off": _off_weight(Hi),
+    }
+
+
+def proxy_better(c, b):
+    """Return whether candidate ``c`` beats ``b`` in the proxy order of the module docstring."""
+    if c["within"] != b["within"]:
+        return c["within"]
+    if not c["within"] and c["terms"] != b["terms"]:
+        return c["terms"] < b["terms"]
+    if c["key"] != b["key"]:
+        return c["key"] < b["key"]
+    if c["terms"] != b["terms"]:
+        return c["terms"] < b["terms"]
+    return c["off"] < 0.95 * b["off"]
+
+
+def _searchable(to_spherical, n, w, eim, v):
+    # A single complete shell only: several shells, or part of one, keep the fitting basis.
+    return (
+        to_spherical is not None
+        and np.shape(to_spherical)[0] == n
+        and _shell_l(to_spherical) is not None
+        and w is not None
+        and eim is not None
+        and v.shape[0] > 0
+    )
+
+
+def ed_basis_candidates(
+    H_imp,
+    v,
+    H_bath,
+    u4,
+    *,
+    to_spherical=None,
+    w=None,
+    eim=None,
+    x_lim=None,
+    max_u_densify=2.0,
+    max_u_ceiling=4.0,
+    u_terms_reference=None,
+    tol=1e-6,
+    max_candidates=6,
+):
+    """Return the impurity rotations worth comparing by what they cost the solver, best proxy first.
+
+    For a caller that measures the cost (the solve's own ground state, say) instead of trusting the
+    proxy key of :func:`choose_ed_basis`.  Returns a list of dicts with ``shape`` (label), ``R``
+    (unitary, columns are solver orbitals in the fitting orbitals), ``blocks`` (impurity orbitals of
+    each solver block), ``sizes`` (all block sizes, impurity and bath, descending), ``terms`` (Coulomb
+    terms), ``within`` (inside the ``max_u_densify`` budget) and ``off``.  The fitting basis
+    (``R = I``, shape ``"fitting basis"``) is always first.
+
+    Candidates: the fitting basis; every named shape of
+    :func:`rspt2spectra.fit_basis._tier1_candidates` up to ``max_u_ceiling`` times the reference terms
+    (a sanity ceiling, not the budget: it only keeps out the dense generic rotations); the Jacobi
+    rotation restricted to the ``max_u_densify`` budget (what :func:`choose_ed_basis` would pick) and
+    the unrestricted one.  Duplicates (same partition, terms and off-diagonal weight) are dropped, and so
+    is every candidate whose partition is coarser than the finest one found (the fitting basis is kept
+    regardless); at most ``max_candidates`` are returned.  Ties on the partition are what a caller
+    measures.
+    """
+    H_imp = np.asarray(H_imp, dtype=complex)
+    v = np.asarray(v, dtype=complex)
+    H_bath = np.asarray(H_bath, dtype=complex)
+    n = H_imp.shape[0]
+    n_ref = count_u_terms(u4) if u_terms_reference is None else int(u_terms_reference)
+    budget = _budget(max_u_densify, n_ref, n)
+    ceiling = max(_budget(max_u_ceiling, n_ref, n), budget)
+
+    def evaluate(label, R):
+        return _evaluate(label, R, H_imp, v, H_bath, u4, budget)
+
+    fit = evaluate("fitting basis", np.eye(n, dtype=complex))
+    found = []
+    if _searchable(to_spherical, n, w, eim, v):
+        hyb = model_hybridization(v, H_bath, w, eim)
+        mats, window, mat = _basis_stack(hyb, H_imp, w, x_lim)
+        for label, Q in _tier1_candidates(mats, window, mat, u4, to_spherical, ceiling, tol):
+            found.append(evaluate(label, _align_columns(Q)))
+        start = fit
+        for c in found:
+            if proxy_better(c, start):
+                start = c
+        Rj = _joint_diagonalize(mats, Q0=start["R"], u4=u4, budget=budget)
+        found.append(evaluate("budgeted free rotation", _align_columns(Rj)))
+        Rf = _joint_diagonalize(mats, Q0=start["R"])
+        found.append(evaluate("free rotation", _align_columns(Rf)))
+    found = [c for c in found if c["terms"] <= ceiling]
+
+    def same(a, b):
+        return (
+            a["sizes"] == b["sizes"]
+            and a["terms"] == b["terms"]
+            and np.isclose(a["off"], b["off"], rtol=1e-6, atol=1e-12)
+        )
+
+    kept = [fit]
+    for c in found:
+        if any(same(c, k) for k in kept):
+            continue
+        kept.append(c)
+    # Only the finest partition competes: a coarser one never beats it on what the solve pays (measured on
+    # UO2, CoO, CeO2 and LMO, Dec 2026), and among the tied ones only a measurement tells them apart -- the
+    # Coulomb term count does not (LMO: complex harmonics have 340 terms against 516, and cost 2.8x more).
+    # The fitting basis stays whatever its partition: it is the reference the caller compares against.
+    best_key = min(c["key"] for c in kept)
+    pruned = [fit] + [c for c in kept[1:] if c["key"] == best_key]
+    rest = pruned[1:]
+    ordered = []
+    while rest:
+        best = rest[0]
+        for c in rest[1:]:
+            if proxy_better(c, best):
+                best = c
+        ordered.append(best)
+        rest = [c for c in rest if c is not best]
+    return [fit] + ordered[: max(int(max_candidates) - 1, 0)]
+
+
 def choose_ed_basis(
     H_imp,
     v,
@@ -92,7 +235,7 @@ def choose_ed_basis(
     tol=1e-6,
     info=None,
 ):
-    """Choose the impurity rotation the exact diagonalization works in.
+    """Choose the impurity rotation the exact diagonalization works in, by the proxy key.
 
     Parameters
     ----------
@@ -128,60 +271,25 @@ def choose_ed_basis(
     H_bath = np.asarray(H_bath, dtype=complex)
     n = H_imp.shape[0]
     n_ref = count_u_terms(u4) if u_terms_reference is None else int(u_terms_reference)
-    if not np.isfinite(max_u_densify) or max_u_densify * n_ref >= n**4:
-        budget = n**4
-    else:
-        budget = max(int(np.floor(max_u_densify * n_ref * (1 + 1e-12) + 1e-9)), n_ref)
-    identity = np.eye(n, dtype=complex)
+    budget = _budget(max_u_densify, n_ref, n)
 
     def evaluate(label, R):
-        Hi = np.conj(R.T) @ H_imp @ R
-        blocks, sizes = solver_blocks(Hi, v @ R, H_bath)
-        terms = count_u_terms(_rotate_u4(u4, R))
-        return {
-            "shape": label,
-            "R": R,
-            "blocks": blocks,
-            "sizes": sizes,
-            "key": _partition_key(sizes),
-            "terms": terms,
-            "within": terms <= budget,
-            "off": _off_weight(Hi),
-        }
+        return _evaluate(label, R, H_imp, v, H_bath, u4, budget)
 
-    def better(c, b):
-        if c["within"] != b["within"]:
-            return c["within"]
-        if not c["within"] and c["terms"] != b["terms"]:
-            return c["terms"] < b["terms"]
-        if c["key"] != b["key"]:
-            return c["key"] < b["key"]
-        if c["terms"] != b["terms"]:
-            return c["terms"] < b["terms"]
-        return c["off"] < 0.95 * b["off"]
-
-    current = evaluate("fitting basis", identity)
+    current = evaluate("fitting basis", np.eye(n, dtype=complex))
     best = current
     candidates = []
-    # A single complete shell only: several shells, or part of one, keep the fitting basis.
-    searchable = (
-        to_spherical is not None
-        and np.shape(to_spherical)[0] == n
-        and _shell_l(to_spherical) is not None
-        and w is not None
-        and eim is not None
-    )
-    if searchable and v.shape[0] > 0:
+    if _searchable(to_spherical, n, w, eim, v):
         hyb = model_hybridization(v, H_bath, w, eim)
         mats, window, mat = _basis_stack(hyb, H_imp, w, x_lim)
         candidates = _tier1_candidates(mats, window, mat, u4, to_spherical, budget, tol)
         for label, Q in candidates:
             c = evaluate(label, _align_columns(Q))
-            if better(c, best):
+            if proxy_better(c, best):
                 best = c
         Rj = _joint_diagonalize(mats, Q0=best["R"], u4=u4, budget=budget)
         c = evaluate("budgeted free rotation", _align_columns(Rj))
-        if better(c, best):
+        if proxy_better(c, best):
             best = c
 
     if info is not None:
@@ -191,8 +299,8 @@ def choose_ed_basis(
             u_terms_fit=current["terms"],
             u_terms_reference=n_ref,
             u_budget=budget,
-            sizes=sorted(best["sizes"], reverse=True),
-            sizes_fit=sorted(current["sizes"], reverse=True),
+            sizes=best["sizes"],
+            sizes_fit=current["sizes"],
             changed=best is not current,
             searched=[label for label, _ in candidates],
         )

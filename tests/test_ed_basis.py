@@ -3,7 +3,7 @@
 import numpy as np
 
 from rspt2spectra import fit_basis
-from rspt2spectra.ed_basis import choose_ed_basis, model_hybridization, solver_blocks
+from rspt2spectra.ed_basis import choose_ed_basis, ed_basis_candidates, model_hybridization, solver_blocks
 from rspt2spectra.utils import _rotate_u4, count_u_terms
 
 L = 2
@@ -94,3 +94,47 @@ def test_model_hybridization_is_diagonal_for_a_diagonal_model():
     off = hyb - np.einsum("wii->wi", hyb)[:, :, None] * np.eye(N)
     assert np.max(np.abs(off)) == 0
     assert np.all(np.einsum("wii->wi", hyb).imag <= 0)
+
+
+def _candidates(Q_fit, **kw):
+    U_sph = _quadrupole_u4()
+    H_imp, v, H_bath = _diagonal_model()
+    return ed_basis_candidates(
+        H_imp,
+        v,
+        H_bath,
+        _rotate_u4(U_sph, Q_fit),
+        to_spherical=np.conj(Q_fit.T),
+        w=np.linspace(-1.0, 0.5, 80),
+        eim=0.05,
+        u_terms_reference=count_u_terms(U_sph),
+        **kw,
+    )
+
+
+def test_candidates_start_with_the_fitting_basis_and_are_unitary():
+    rng = np.random.default_rng(4)
+    G = np.linalg.qr(rng.normal(size=(5, 5)) + 1j * rng.normal(size=(5, 5)))[0]
+    Q_fit = np.kron(np.eye(2), fit_basis.complex_to_real_harmonics_unitary(L) @ G)
+    cands = _candidates(Q_fit, max_u_densify=2.0)
+    assert cands[0]["shape"] == "fitting basis"
+    assert np.allclose(cands[0]["R"], np.eye(N))
+    for c in cands:
+        assert np.allclose(c["R"].conj().T @ c["R"], np.eye(N), atol=1e-10)
+
+
+def test_candidates_share_the_finest_partition_and_respect_the_cap():
+    rng = np.random.default_rng(4)
+    G = np.linalg.qr(rng.normal(size=(5, 5)) + 1j * rng.normal(size=(5, 5)))[0]
+    Q_fit = np.kron(np.eye(2), fit_basis.complex_to_real_harmonics_unitary(L) @ G)
+    cands = _candidates(Q_fit, max_u_densify=2.0)
+    best = min(c["key"] for c in cands)
+    assert all(c["key"] == best for c in cands[1:])
+    assert len(_candidates(Q_fit, max_u_densify=2.0, max_candidates=2)) <= 2
+
+
+def test_candidates_include_shapes_over_the_budget():
+    """The budget only ranks in the proxy choice: a candidate over it is still offered for measurement."""
+    real = np.kron(np.eye(2), fit_basis.complex_to_real_harmonics_unitary(L))
+    tight = _candidates(real, max_u_densify=1.0, max_u_ceiling=10.0, max_candidates=10)
+    assert any(not c["within"] for c in tight)
