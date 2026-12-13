@@ -44,7 +44,7 @@ from .bath_optimizer import (
     max_bath_states,
     same_basin,
 )
-from .fit_options import DEFAULT_BASIN_MEMORY, DEFAULT_HYB_TOL
+from .fit_options import DEFAULT_ALLOC_TOL, DEFAULT_BASIN_MEMORY, DEFAULT_HYB_TOL
 from .symmetries import (
     DEFAULT_SYMMETRY_TOL,
     describe,
@@ -185,6 +185,7 @@ def fit_hyb(
     warm_start_info=None,
     hyb_weight_rel_tol=HYB_WEIGHT_REL_TOL,
     bath_alloc="measured",
+    alloc_tol=DEFAULT_ALLOC_TOL,
     memories=None,
     basin_memory=DEFAULT_BASIN_MEMORY,
     prox=0.0,
@@ -244,14 +245,19 @@ def fit_hyb(
     bath_alloc : {"measured", "weight"}
         How the pool of bath states is shared between the blocks (see
         `get_state_per_inequivalent_block`).  Under ``measured`` the pole counts of ``ebs_guess``
-        are kept unless another split is better by more than ``warm_accept_tol``.
+        are kept unless another split is better by more than ``alloc_tol``.
+    alloc_tol : float, default DEFAULT_ALLOC_TOL
+        Relative margin by which a new split must beat the warm-start bath's (see
+        :data:`rspt2spectra.fit_options.DEFAULT_ALLOC_TOL`).  Separate from ``warm_accept_tol``: a
+        changed count costs the block its warm start, a far larger step than a basin switch.
     memories : list of (dict or None), optional
         Per inequivalent block, the basins the previous warm-started fit remembered
         (``warm_start_info[i]["memory"]`` of that fit, energies translated like ``ebs_guess``).
     basin_memory : int
         How many basins each block remembers; ``0`` turns the memory and the neighbour search off.
     prox : float
-        Proximal weight of the warm start (``FitOptions.bath_prox``).  See :func:`fit_block`.
+        Damping of the warm start's soft step, in ``[0, 1)`` (``FitOptions.bath_prox``).  See
+        :func:`rspt2spectra.bath_optimizer.get_v_and_eb_varpro_candidates`.
 
     Returns
     -------
@@ -338,7 +344,7 @@ def fit_hyb(
             rel_tol=hyb_weight_rel_tol,
             mode=bath_alloc,
             previous=previous_levels,
-            keep_tol=warm_accept_tol,
+            keep_tol=alloc_tol,
             report=allocation,
         )
 
@@ -742,18 +748,42 @@ def _quantile_energies(block_hyb, w, weight_array, n, delta):
     return _gaps_to_eb(_pin_into_window(_eb_to_gaps(eb, delta), w[0], w[-1], delta))
 
 
+def _insert_pole(eb, trace, w, delta):
+    """``eb`` with one more pole: at the weighted-trace midpoint of the segment holding the most weight.
+
+    The segments are the intervals between consecutive poles and the two window edges.  The new set
+    is pinned into the window with the usual ``delta`` separation.
+    """
+    cdf = np.concatenate([[0.0], np.cumsum(0.5 * (trace[1:] + trace[:-1]) * np.diff(w))])
+    edges = np.concatenate([[w[0]], np.sort(eb), [w[-1]]])
+    mass = np.diff(np.interp(edges, w, cdf))
+    k = int(np.argmax(mass))
+    if mass[k] <= 0:
+        new = 0.5 * (edges[k] + edges[k + 1])
+    else:
+        lo = np.interp(edges[k], w, cdf)
+        new = np.interp(lo + 0.5 * mass[k], cdf, w)
+    eb = np.sort(np.append(eb, new))
+    return _gaps_to_eb(_pin_into_window(_eb_to_gaps(eb, delta), w[0], w[-1], delta))
+
+
 def allocation_error_curve(block_hyb, w, weight_fun, delta, sym, n_max):
     """Relative fit error of one block with ``1..n_max`` pole levels: the ``measured`` proxy.
 
-    For every count the poles start at the quantiles of the block's weighted spectral trace and
-    are refined by the same local minimizer basin-hopping runs at each hop, on the reduced VARPRO
+    Every count is refined from two deterministic starts, and the better one is kept: the quantiles
+    of the block's weighted spectral trace, and the best set of one pole fewer with a pole added in
+    the segment that holds the most weight (:func:`_insert_pole`).  One start alone lands in a
+    different local minimum from one call to the next, which moved a count's error by 10-20 % and
+    flipped the split on a near tie; the chained start follows the previous count's minimum, so the
+    curve changes smoothly with the hybridization.
+
+    Each start is refined by the local minimizer of the basin-hopping walk, on the reduced VARPRO
     cost; residues and constant are solved for exactly.  The cost is divided by the cost of the
     empty model, so blocks of different weight compare on the same scale, and the curve is made
     non-increasing (``n`` poles can always do what fewer did, with zero residues).  A mirrored
     (particle-hole) block is estimated without the mirror: the proxy only has to rank counts.
 
-    It costs one local minimization per count (about 0.1 s for a few tens of poles), against the
-    150 hops of every basin-hopping fit, and draws no random numbers, so every MPI rank agrees.
+    It draws no random numbers, so every MPI rank agrees.
 
     Returns
     -------
@@ -766,15 +796,25 @@ def allocation_error_curve(block_hyb, w, weight_fun, delta, sym, n_max):
         return np.zeros(n_max)
     # Already relative: the cost is divided by the empty model's.
     fg = _gap_cost_and_grad(_varpro_cost_and_full_grad, z, block_hyb, weight_array, W_mn, sym)
+    trace = np.clip(-np.imag(np.einsum("wii->w", block_hyb)), 0.0, None) * weight_array
     curve = np.empty(n_max)
+    best_eb = None
     for k in range(n_max):
         n = k + 1
-        x0 = _eb_to_gaps(_quantile_energies(block_hyb, w, weight_array, n, delta), delta)
-        res = minimize(fg, x0, **_local_minimizer_kwargs(_gap_bounds(w[0], w[-1], n, delta), tol=SEARCH_TOL))
-        cost = fg(x0)[0]
-        if np.sum(res.x) <= w[-1] and np.isfinite(res.fun):
-            cost = min(cost, res.fun)
-        curve[k] = cost
+        kwargs = _local_minimizer_kwargs(_gap_bounds(w[0], w[-1], n, delta), tol=SEARCH_TOL)
+        starts = [_quantile_energies(block_hyb, w, weight_array, n, delta)]
+        if best_eb is not None:
+            starts.append(_insert_pole(best_eb, trace, w, delta))
+        best_cost, best_x = np.inf, None
+        for eb0 in starts:
+            x0 = _eb_to_gaps(eb0, delta)
+            res = minimize(fg, x0, **kwargs)
+            # The start itself counts too: the refinement must not end outside the window.
+            for x, cost in ((x0, fg(x0)[0]), (res.x, res.fun)):
+                if np.sum(x) <= w[-1] and np.isfinite(cost) and cost < best_cost:
+                    best_cost, best_x = cost, x
+        curve[k] = best_cost
+        best_eb = _gaps_to_eb(best_x)
     return np.minimum.accumulate(curve)
 
 

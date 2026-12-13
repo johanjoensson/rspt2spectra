@@ -58,6 +58,12 @@ DEFAULT_ED_SWITCH_MARGIN = 0.1
 #: :func:`rspt2spectra.hyb_fit.fit_block`.
 DEFAULT_BASIN_MEMORY = 4
 
+#: The default ``alloc_tol``: under ``bath_alloc measured`` a warm start keeps the previous fit's
+#: pole split unless another split's measured error is lower by more than this relative margin.
+#: Wide on purpose: the measured errors carry 10-20 % local-minimum noise per count from one call to
+#: the next, and every change of a block's count throws its warm start away (a cold fit).
+DEFAULT_ALLOC_TOL = 0.25
+
 #: How the pool of bath states is shared between the inequivalent blocks.  ``measured`` (the
 #: default since Dec 2026) splits it to minimize the blocks' relative fit error, each weighted by its
 #: orbital count and estimated from a cheap fit at every candidate count, so a broad block gets the
@@ -93,9 +99,10 @@ class FitOptions:
     warm_tol: float = 0.05
     #: Distinct local minima per block remembered across calls (see :data:`DEFAULT_BASIN_MEMORY`).
     basin_memory: int = DEFAULT_BASIN_MEMORY
-    #: Proximal weight of the warm start: the previous basin is refined against
-    #: ``cost * (1 + bath_prox * sum(((e - e_prev) / delta)^2))``, which damps how far its energies
-    #: move per call (their soft directions most) and vanishes at a fixed point.  ``0`` (default) is off.
+    #: Damping of the warm start, in ``[0, 1)``: along its softest direction the bath takes only
+    #: ``1 - bath_prox`` of the step to its basin's minimum per call (stiffer directions more).  The
+    #: penalty is scaled by the measured curvature every call and vanishes at a fixed point.
+    #: ``0`` (default) is off; ``0.5`` halves the soft step.
     bath_prox: float = 0.0
     #: Tikhonov regularisation of the hopping amplitudes.
     gamma: float = 0.01
@@ -115,6 +122,9 @@ class FitOptions:
     hyb_tol: float = DEFAULT_HYB_TOL
     #: One of :data:`BATH_ALLOC_MODES`: how the bath-state pool is shared between the blocks.
     bath_alloc: str = "measured"
+    #: ``bath_alloc measured``: keep the previous pole split unless another is better by this margin
+    #: (see :data:`DEFAULT_ALLOC_TOL`; ``1`` never changes it on a warm start).
+    alloc_tol: float = DEFAULT_ALLOC_TOL
     #: One of :data:`ED_BASIS_MODES`.
     ed_basis: str = "measured"
     #: ``ed_basis measured``: the Coulomb-term ceiling of a candidate, relative to the caller's tensor.
@@ -134,10 +144,12 @@ class FitOptions:
             )
         if not 0 <= self.warm_tol <= 1:
             raise ValueError(f"warm_tol must be between 0 and 1, got {self.warm_tol!r}")
+        if not 0 <= self.alloc_tol <= 1:
+            raise ValueError(f"alloc_tol must be between 0 and 1, got {self.alloc_tol!r}")
         if int(self.basin_memory) != self.basin_memory or self.basin_memory < 0:
             raise ValueError(f"basin_memory must be a whole number of at least 0, got {self.basin_memory!r}")
-        if not np.isfinite(self.bath_prox) or self.bath_prox < 0:
-            raise ValueError(f"bath_prox must be a finite number that is not negative, got {self.bath_prox!r}")
+        if not 0 <= self.bath_prox < 1:
+            raise ValueError(f"bath_prox must be at least 0 and below 1, got {self.bath_prox!r}")
         if self.freeze_bath_energies and not self.warm_start:
             raise ValueError(
                 "freeze_bath_energies and cold_fit contradict each other: freezing holds the previous "
@@ -187,7 +199,7 @@ _LABELS = (
     ("warm_start", "Warm-start bath fit"),
     ("warm_tol", "Warm-start margin"),
     ("basin_memory", "Remembered fit minima per block"),
-    ("bath_prox", "Warm-start proximal weight"),
+    ("bath_prox", "Warm-start damping of the soft step"),
     ("gamma", "Fit regularization gamma"),
     ("weight_function", "Fitting weight function"),
     ("weight", "Fitting weight factor"),
@@ -196,6 +208,7 @@ _LABELS = (
     ("u_densify", "Max. Coulomb densification"),
     ("hyb_tol", "Min. hybridization weight (rel.)"),
     ("bath_alloc", "Bath-state allocation"),
+    ("alloc_tol", "Bath-state allocation keep margin"),
     ("ed_basis", "ED basis"),
     ("u_ceiling", "ED basis Coulomb ceiling (measured)"),
     ("ed_probe_dets", "ED basis probe determinants"),
@@ -233,6 +246,7 @@ _VALUED = {
     "u_densify": ("u_densify", _number),
     "hyb_tol": ("hyb_tol", _number),
     "bath_alloc": ("bath_alloc", _word(BATH_ALLOC_MODES)),
+    "alloc_tol": ("alloc_tol", _number),
     "ed_basis": ("ed_basis", _word(ED_BASIS_MODES)),
     "u_ceiling": ("u_ceiling", _number),
     "ed_probe_dets": ("ed_probe_dets", lambda option, token: int(_number(option, token))),

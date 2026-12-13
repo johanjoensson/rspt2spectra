@@ -621,6 +621,7 @@ def fit_bath(
             warm_start_info=warm_start_info,
             hyb_weight_rel_tol=options.hyb_tol,
             bath_alloc=options.bath_alloc,
+            alloc_tol=options.alloc_tol,
             memories=previous_memory if previous_energies is not None else None,
             basin_memory=options.basin_memory,
             prox=options.bath_prox,

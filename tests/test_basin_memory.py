@@ -193,8 +193,20 @@ def test_prox_damps_how_far_the_incumbent_moves():
     start = _candidates(hyb, [np.array([-0.5, -0.4, -0.3, -0.2])], neighbours=False)[0][0]["free"]
     shifted = _band(-0.55, -0.05)
     free = _candidates(shifted, [start], neighbours=False)[0][0]["free"]
-    damped = _candidates(shifted, [start], neighbours=False, prox=1.0)[0][0]["free"]
+    damped = _candidates(shifted, [start], neighbours=False, prox=0.9)[0][0]["free"]
     assert np.max(np.abs(damped - start)) < 0.5 * np.max(np.abs(free - start))
+
+
+@pytest.mark.parametrize("prox", [0.25, 0.5, 0.8])
+def test_prox_is_the_fraction_of_the_soft_step_held_back(prox):
+    # The curvature sets the penalty, so bath_prox means the same in any landscape: along the
+    # softest direction the incumbent takes 1 - prox of the step to its basin's minimum.
+    hyb = _band(-0.6, -0.1)
+    start = _candidates(hyb, [np.array([-0.5, -0.4, -0.3, -0.2])], neighbours=False)[0][0]["free"]
+    candidates, landscape = _candidates(_band(-0.58, -0.08), [start], neighbours=False, prox=prox)
+    damped, minimum = candidates[0]["free"] - start, candidates[1]["free"] - start
+    soft = landscape.modes[:, 0]
+    assert (soft @ damped) / (soft @ minimum) == pytest.approx(1 - prox, abs=0.03)
 
 
 def test_fit_options_read_the_new_words():
@@ -204,6 +216,8 @@ def test_fit_options_read_the_new_words():
         FitOptions(basin_memory=-1)
     with pytest.raises(ValueError):
         FitOptions(bath_prox=-0.1)
+    with pytest.raises(ValueError, match="below 1"):
+        FitOptions(bath_prox=1.0)
 
 
 def test_prox_is_not_undone_by_its_own_basins_undamped_minimum():
@@ -211,7 +225,7 @@ def test_prox_is_not_undone_by_its_own_basins_undamped_minimum():
     hyb = _band(-0.6, -0.1)
     start = _candidates(hyb, [np.array([-0.5, -0.4, -0.3, -0.2])], neighbours=False)[0][0]["free"]
     shifted = _band(-0.55, -0.05)
-    out = _select(shifted, start, None, tol=0.0, prox=1.0)
+    out = _select(shifted, start, None, tol=0.0, prox=0.9)
     assert out["status"] == "refined"
     moved = np.max(np.abs(np.sort(out["fit"][0]) - start))
     free = _select(shifted, start, None, tol=0.0)

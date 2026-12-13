@@ -1408,6 +1408,11 @@ def _gap_hessian(fg, x, gap_bounds, h=1e-4):
     return 0.5 * (H + H.T)
 
 
+#: Floor of the softest relative curvature the ``prox`` damping is scaled by: a flat or slightly
+#: concave probe (a minimum on a bound, numerical noise) must not switch the damping off.
+PROX_MIN_CURVATURE = 1e-6
+
+
 @dataclass
 class Landscape:
     """How flat the fit's cost is around a minimum, in the free bath energies.
@@ -1495,10 +1500,15 @@ def get_v_and_eb_varpro_candidates(
     their :func:`basin_key`) are merged, keeping the first.  Each distinct endpoint is finished like every other fit
     (:func:`_finish_gap_fit`), so all costs are comparable.
 
-    ``prox`` (relative cost per ``delta^2`` of displacement, 0 = off) refines the *incumbent*
-    against ``cost + prox * cost(seed) * sum(((e - e_seed) / delta)^2)``, and holds its energies
-    in the final polish.  At a fixed point of the DMFT loop ``e = e_seed`` and the term vanishes,
-    so it changes how the loop gets there, not where it ends.
+    ``prox`` (in ``[0, 1)``, 0 = off) damps the *incumbent*: along the softest direction of its
+    basin it takes only ``1 - prox`` of the step from ``e_seed`` to the basin's minimum.  It is
+    refined against ``cost + kappa * sum((e - e_seed)^2)`` and its energies are held in the final
+    polish.  ``kappa`` follows from the probed curvature: with ``r`` the softest relative curvature
+    (:class:`Landscape`) and ``C`` the minimum's cost, a quadratic cost moves a fraction
+    ``r / (r + kappa * delta^2 / C)`` of the way, so ``kappa = C * r * prox / ((1 - prox) * delta^2)``.
+    Stiffer directions are damped less (a fraction ``r_i / (r_i + r * prox / (1 - prox))``).  At a
+    fixed point of the DMFT loop ``e = e_seed`` and the term vanishes, so it changes how the loop
+    gets there, not where it ends.
 
     Draws no random numbers.  Returns ``(candidates, landscape)``: ``candidates`` is a list of
     dicts with ``eb`` (full pole set), ``v``, ``C``, ``cost``, ``free`` (the free energies after
@@ -1531,9 +1541,15 @@ def get_v_and_eb_varpro_candidates(
 
     seed_gaps = [_repair_gaps(_eb_to_gaps(np.sort(np.asarray(s, dtype=float)), delta), lo, hi, delta) for s in seeds]
     x_inc = seed_gaps[0]
-    if prox > 0:
+    # The incumbent's basin minimum, and how flat the basin is there.
+    x_min = quench(x_inc)
+    landscape = None
+    if neighbours or prox > 0:
+        landscape = landscape_probe(fg, x_min, gap_bounds, delta, live=live(x_min))
+    if prox > 0 and len(landscape.curvature):
         e_anchor = _gaps_to_eb(x_inc)
-        weight = prox * fg(x_inc)[0] / delta**2
+        softest = max(float(landscape.curvature[0]), PROX_MIN_CURVATURE)
+        weight = landscape.cost * softest * prox / ((1 - prox) * delta**2)
 
         def prox_fg(p):
             c, g = fg(p)
@@ -1541,17 +1557,7 @@ def get_v_and_eb_varpro_candidates(
             return c + weight * float(d @ d), g + _gaps_grad(2 * weight * d)
 
         add(quench(x_inc, prox_fg), 0, held=True)
-    else:
-        add(quench(x_inc), 0)
-    landscape = None
-    x_min = endpoints[0][0]
-    if neighbours:
-        # Probe the unpenalized landscape at the incumbent's own (unpenalized) minimum.
-        if prox > 0:
-            x_min = quench(x_inc)
-        landscape = landscape_probe(fg, x_min, gap_bounds, delta, live=live(x_min))
-        if prox > 0:
-            add(x_min, 0)
+    add(x_min, 0)
     for i, x0 in enumerate(seed_gaps[1:], start=1):
         add(quench(x0), i)
     if neighbours:

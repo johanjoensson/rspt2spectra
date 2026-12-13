@@ -10,6 +10,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
+import rspt2spectra.hyb_fit as hf
 from rspt2spectra.bath_optimizer import get_hyb
 from rspt2spectra.fit_options import FitOptions, parse_fit_tokens
 from rspt2spectra.h0 import bath_fit_fingerprint
@@ -128,6 +129,50 @@ def test_bath_alloc_is_a_fit_option_and_part_of_the_fingerprint():
     with pytest.raises(ValueError, match="bath_alloc"):
         parse_fit_tokens(["bath_alloc", "even"])
     basis = SimpleNamespace(fingerprint="basis")
-    assert bath_fit_fingerprint(basis, W, DELTA, 10, FitOptions()) != bath_fit_fingerprint(
-        basis, W, DELTA, 10, options
-    )
+    assert bath_fit_fingerprint(basis, W, DELTA, 10, FitOptions()) != bath_fit_fingerprint(basis, W, DELTA, 10, options)
+
+
+def test_alloc_tol_is_a_fit_option_with_a_wide_default():
+    assert FitOptions().alloc_tol == 0.25
+    options, unused = parse_fit_tokens(["alloc_tol", "0.4", "warm_tol", "0.05"])
+    assert options.alloc_tol == 0.4 and options.warm_tol == 0.05 and unused == []
+    with pytest.raises(ValueError, match="alloc_tol"):
+        FitOptions(alloc_tol=1.5)
+    # Hysteresis, like warm_tol: a stored fit is not refitted because it changed.
+    basis = SimpleNamespace(fingerprint="basis")
+    assert bath_fit_fingerprint(basis, W, DELTA, 10, FitOptions()) == bath_fit_fingerprint(basis, W, DELTA, 10, options)
+
+
+def test_the_split_keeps_the_previous_counts_by_alloc_tol_not_warm_tol(nio_like, monkeypatch):
+    seen = {}
+
+    class Stop(Exception):
+        pass
+
+    def spy(*args, **kwargs):
+        seen.update(kwargs)
+        raise Stop
+
+    monkeypatch.setattr(hf, "get_state_per_inequivalent_block", spy)
+    structure, hyb = nio_like
+    guess = [np.linspace(-0.5, -0.2, 6), np.linspace(-0.8, -0.3, 10)]  # one per inequivalent block
+    with pytest.raises(Stop):
+        hf.fit_hyb(
+            W, DELTA, hyb, 8, structure, 0.01, verbose=False, ebs_guess=guess, warm_accept_tol=0.05, alloc_tol=0.3
+        )
+    assert seen["keep_tol"] == 0.3
+    assert list(seen["previous"]) == [6, 10]
+
+
+def test_a_noisy_near_tie_keeps_the_previous_split_at_the_default_margin(nio_like):
+    best = [int(n) for n in _split(nio_like, mode="measured")]
+    # One level moved from one family to the other (2 and 3 orbitals, pool 8 * 5 = 40).  The measured
+    # error is flat near its optimum, so this neighbour is within the default margin and is kept.
+    near = [best[0] - 1, best[1] + 1] if 2 * (best[0] - 1) + 3 * (best[1] + 1) <= 40 else [best[0] + 1, best[1] - 1]
+    report = {}
+    kept = _split(nio_like, mode="measured", previous=near, keep_tol=FitOptions().alloc_tol, report=report)
+    assert report["kept previous"]
+    assert [int(n) for n in kept] == near
+    # About 8 % worse here: the old coupling to warm_tol 0.05 would have changed it (a cold fit).
+    _split(nio_like, mode="measured", previous=near, keep_tol=0.05, report=report)
+    assert not report["kept previous"]
