@@ -25,6 +25,7 @@ from scipy.optimize import minimize
 from scipy.signal import find_peaks, peak_widths
 
 from .bath_optimizer import (
+    SEARCH_TOL,
     _eb_to_gaps,
     _gap_bounds,
     _gap_cost_and_grad,
@@ -35,13 +36,15 @@ from .bath_optimizer import (
     _varpro_cost_and_full_grad,
     _varpro_setup,
     _zero_model_cost,
+    basin_key,
     free_window,
     get_v_and_eb_varpro_basin_hopping,
+    get_v_and_eb_varpro_candidates,
     get_v_and_eb_varpro_held,
-    get_v_and_eb_varpro_local,
     max_bath_states,
+    same_basin,
 )
-from .fit_options import DEFAULT_HYB_TOL
+from .fit_options import DEFAULT_BASIN_MEMORY, DEFAULT_HYB_TOL
 from .symmetries import (
     DEFAULT_SYMMETRY_TOL,
     describe,
@@ -182,6 +185,9 @@ def fit_hyb(
     warm_start_info=None,
     hyb_weight_rel_tol=HYB_WEIGHT_REL_TOL,
     bath_alloc="measured",
+    memories=None,
+    basin_memory=DEFAULT_BASIN_MEMORY,
+    prox=0.0,
 ):
     """Fit bath energies and hoppings to the hybridization function.
 
@@ -239,6 +245,13 @@ def fit_hyb(
         How the pool of bath states is shared between the blocks (see
         `get_state_per_inequivalent_block`).  Under ``measured`` the pole counts of ``ebs_guess``
         are kept unless another split is better by more than ``warm_accept_tol``.
+    memories : list of (dict or None), optional
+        Per inequivalent block, the basins the previous warm-started fit remembered
+        (``warm_start_info[i]["memory"]`` of that fit, energies translated like ``ebs_guess``).
+    basin_memory : int
+        How many basins each block remembers; ``0`` turns the memory and the neighbour search off.
+    prox : float
+        Proximal weight of the warm start (``FitOptions.bath_prox``).  See :func:`fit_block`.
 
     Returns
     -------
@@ -400,6 +413,9 @@ def fit_hyb(
             optimize_bath_energies=optimize_bath_energies,
             warm_accept_tol=warm_accept_tol,
             warm_start_info=block_info,
+            memory=None if memories is None else memories[inequivalent_block_i],
+            basin_memory=basin_memory,
+            prox=prox,
         )
         # Remove states with negligible hopping.  On a mirrored bath the two
         # members of a pair are dropped together, so pruning cannot leave behind
@@ -746,19 +762,19 @@ def allocation_error_curve(block_hyb, w, weight_fun, delta, sym, n_max):
     """
     sym = replace(sym, particle_hole=False, zero_pole=False)
     z, weight_array, W_mn = _varpro_setup(w, delta, weight_fun, 3)
-    scale = _zero_model_cost(block_hyb, weight_array, W_mn)
-    if scale <= 0:
+    if _zero_model_cost(block_hyb, weight_array, W_mn) <= 0:
         return np.zeros(n_max)
+    # Already relative: the cost is divided by the empty model's.
     fg = _gap_cost_and_grad(_varpro_cost_and_full_grad, z, block_hyb, weight_array, W_mn, sym)
     curve = np.empty(n_max)
     for k in range(n_max):
         n = k + 1
         x0 = _eb_to_gaps(_quantile_energies(block_hyb, w, weight_array, n, delta), delta)
-        res = minimize(fg, x0, **_local_minimizer_kwargs(_gap_bounds(w[0], w[-1], n, delta)))
+        res = minimize(fg, x0, **_local_minimizer_kwargs(_gap_bounds(w[0], w[-1], n, delta), tol=SEARCH_TOL))
         cost = fg(x0)[0]
         if np.sum(res.x) <= w[-1] and np.isfinite(res.fun):
             cost = min(cost, res.fun)
-        curve[k] = cost / scale
+        curve[k] = cost
     return np.minimum.accumulate(curve)
 
 
@@ -882,6 +898,9 @@ def fit_block(
     optimize_bath_energies=True,
     warm_accept_tol=DEFAULT_WARM_ACCEPT_TOL,
     warm_start_info=None,
+    memory=None,
+    basin_memory=DEFAULT_BASIN_MEMORY,
+    prox=0.0,
 ):
     """Fit one hybridization block with VARPRO basin-hopping.
 
@@ -894,26 +913,34 @@ def fit_block(
     basin-hopping search over energies is skipped. ``bath_guess`` is then required.
 
     Warm start: with ``bath_guess`` given (e.g. the previous iteration's fit) and
-    ``optimize_bath_energies`` on, two more candidates are priced next to the global
-    search: the guess refined *locally* ("refined": the same basin, energies free to relax)
-    and the guess itself ("held": energies unchanged, hoppings re-solved).  The first of
-    refined, held and global whose cost is within the relative margin ``warm_accept_tol`` of
-    the cheapest one is returned, so the bath leaves its basin only for an improvement larger
-    than the margin (``warm_accept_tol = 1`` never leaves it).  The energies themselves are
-    not pinned: refined is preferred over held so that the bath follows a continuously
-    drifting hybridization (e.g. a moving chemical potential) instead of falling behind it.
-    To pin the energies, freeze them (``optimize_bath_energies=False``).
-    All three costs are the cost of the final polish, so they are comparable. Without this hysteresis the global
-    minimum flips between near-degenerate basins as the hybridization drifts from
-    one iteration to the next, and the bath -- and with it the self-energy -- jumps.
-    Both costs are measured against *this* hybridization, so a poor or stale guess
-    simply loses to the global fit. A guess whose state count does not match this
-    fit's skips the hysteresis and only seeds the global search.
+    ``optimize_bath_energies`` on, the fit is chosen among the distinct local minima near the
+    previous bath (:func:`_warm_select`): the guess refined *locally* ("refined", energies free to
+    relax -- the incumbent), the guess itself ("held", hoppings re-solved), every other basin in
+    ``memory`` refined on this hybridization, the minima one barrier away from the incumbent along
+    its softest Hessian directions, and the global basin-hopping fit.  The incumbent is kept unless
+    another is cheaper by more than the relative margin ``warm_accept_tol`` (``1`` never leaves it);
+    a basin the selection left recently needs ``warm_accept_tol * 2**departures``, so a cycle
+    between basins dies out.  All costs are the cost of the final polish, so they are comparable.
+
+    Why: the cost often has several near-degenerate minima a few ``delta`` apart along a soft
+    direction (NiO eg, Dec 2026: three, 0.1-7 % apart, the cheapest changing with the
+    hybridization).  The random walk of basin hopping did not find the neighbours, so the bath stayed
+    in a basin until it vanished and then snapped to another, and the DMFT loop cycled.  Remembering
+    the basins and searching along the soft directions makes the comparison complete; the margin
+    and the departure penalty make it stable.  ``basin_memory = 0`` restores the previous rule
+    (refined, then held, then global).  ``prox > 0`` refines the incumbent against a proximal term
+    (see :func:`rspt2spectra.bath_optimizer.get_v_and_eb_varpro_candidates`).
+
+    To pin the energies, freeze them (``optimize_bath_energies=False``).  A guess whose state count
+    does not match this fit's skips all this and only seeds the global search.
 
     ``warm_start_info``, when given, is a dict that receives the outcome: key
-    ``"status"`` (``"cold"``, ``"held"``, ``"refined"``, ``"replaced"``,
-    ``"state count changed"`` or ``"frozen"``) and, where computed, ``"cost held"``,
-    ``"cost refined"`` and ``"cost global"`` (``"cost warm"`` for a frozen fit).
+    ``"status"`` (``"cold"``, ``"held"``, ``"refined"``, ``"switched"`` (to a remembered or
+    neighbouring basin), ``"replaced"`` (by the global fit), ``"state count changed"`` or
+    ``"frozen"``) and, where computed, ``"cost held"``, ``"cost refined"`` and ``"cost global"``
+    (``"cost warm"`` for a frozen fit); with the memory on also ``"memory"`` (for the next call),
+    ``"source"``, ``"n minima"``, ``"cost best other"`` and ``"softest curvature"`` (the relative
+    cost rise of a ``delta`` move along the flattest direction).
 
     ``sym`` is the block's :class:`rspt2spectra.symmetries.BlockSymmetry`.  When
     it carries particle-hole symmetry only the positive half of the bath is
@@ -1051,6 +1078,8 @@ def fit_block(
         weight_function=weight_fun,
         sym=sym,
         rng=rng,
+        # Warm with a basin memory, the neighbourhood is searched deterministically: the walk is a backstop.
+        niter=WARM_BASIN_HOPS if warm_seed is not None and basin_memory > 0 else COLD_BASIN_HOPS,
     )
     if comm is not None:
         bath_energies, v, C, min_cost = comm.allreduce((bath_energies, v, C, min_cost), op=_get_v_opt_op())
@@ -1058,51 +1087,47 @@ def fit_block(
     status = "cold" if bath_guess is None else "state count changed"
     cost_held = cost_refined = None
     cost_global = abs(min_cost)
+    outcome = None
+    global_free = _positive_half(bath_energies, delta) if sym.particle_hole else np.sort(bath_energies)
     if warm_seed is not None:
         # Computed on the root and broadcast: the local steps draw no random numbers, but
         # floating-point noise across ranks must not split the decision.
-        candidates = None
         if rank == 0:
-            solve_args = (
+            outcome = _warm_select(
                 w,
                 delta,
                 hyb,
                 warm_seed,
+                memory,
+                (bath_energies, v, C, cost_global, global_free),
                 eb_bounds,
                 gamma,
                 regularization,
                 weight_fun,
                 sym,
+                lo,
+                hi,
+                warm_accept_tol,
+                basin_memory,
+                prox,
             )
-            v_h, eb_h, C_h, c_h = get_v_and_eb_varpro_held(*solve_args)
-            v_r, eb_r, C_r, c_r = get_v_and_eb_varpro_local(*solve_args)
-            candidates = ((eb_h, v_h, C_h, c_h), (eb_r, v_r, C_r, c_r))
         if comm is not None:
-            candidates = comm.bcast(candidates, root=0)
-        held, refined = candidates
-        cost_held, cost_refined = abs(held[-1]), abs(refined[-1])
-        # The first candidate within the margin of the cheapest wins.  The previous basin
-        # refined comes first: it follows a hybridization that drifts continuously (as it does
-        # whenever the chemical potential moves, since energies are measured from it) without
-        # jumping basins.  Exactly held energies are only a fallback for a refinement that came
-        # out worse; pinning them would leave the bath behind while the rest of the impurity
-        # model moves with mu, and the DMFT loop could then have no fixed point.  The global
-        # minimum replaces the bath only when it beats both by more than the margin, so
-        # warm_accept_tol = 1 never leaves the previous basin.
-        options = (
-            ("refined", refined, cost_refined),
-            ("held", held, cost_held),
-            ("replaced", (bath_energies, v, C, min_cost), cost_global),
-        )
-        cheapest = min(cost for _, _, cost in options)
-        limit = np.inf if warm_accept_tol >= 1 else cheapest / (1 - warm_accept_tol)
-        status, (bath_energies, v, C, min_cost), _ = next(option for option in options if option[2] <= limit)
+            outcome = comm.bcast(outcome, root=0)
+        status = outcome["status"]
+        bath_energies, v, C, min_cost = outcome["fit"]
+        cost_held, cost_refined = outcome["cost held"], outcome["cost refined"]
+    elif basin_memory > 0:
+        outcome = {"memory": {"basins": [global_free.tolist()], "departures": [0.0]}}
     if warm_start_info is not None:
         warm_start_info["status"] = status
         warm_start_info["cost global"] = cost_global
         if cost_held is not None:
             warm_start_info["cost held"] = cost_held
             warm_start_info["cost refined"] = cost_refined
+        if outcome is not None:
+            for key in ("memory", "source", "n minima", "cost best other", "softest curvature"):
+                if key in outcome:
+                    warm_start_info[key] = outcome[key]
 
     if verbose:
         if cost_held is not None:
@@ -1110,6 +1135,192 @@ def fit_block(
                 f"Warm start:    {status}  (cost held {cost_held:.3e}, refined {cost_refined:.3e},"
                 f" global {cost_global:.3e}, margin {warm_accept_tol:g})"
             )
+            if "n minima" in outcome:
+                curvature = outcome.get("softest curvature")
+                print(
+                    f"Minima:        {outcome['n minima']} distinct near the bath"
+                    + (f", best other {outcome['cost best other']:.3e}" if outcome.get("cost best other") else "")
+                    + (f"; flattest mode: {curvature:.3g} relative cost per delta^2" if curvature is not None else "")
+                    + f"; chosen: {outcome.get('source', status)}"
+                )
         print(f"Final cost:    {abs(min_cost):.3e}")
         print(f"Bath energies: {_fmt_floats(bath_energies)}")
     return bath_energies, v, C
+
+
+#: Basin-hopping hops of a cold fit, and of a warm one with a basin memory (whose neighbourhood search
+#: does the local work; the walk only guards against a distant, much better minimum).
+COLD_BASIN_HOPS = 150
+WARM_BASIN_HOPS = 50
+
+#: Each call, the record of how often the selection left a basin decays by this factor, so the
+#: extra margin for returning to it (``2**departures``) fades within some twenty calls.  A basin left
+#: every other call (a 2-cycle) settles at ``0.9 / (1 - 0.81) ~ 4.7`` departures, a margin of ``x26``:
+#: the cycle cannot go on.  At ``0.7`` it would settle at ``x2.6``, which a cycle driven by 5-10 %
+#: cost swings survives.
+DEPARTURE_DECAY = 0.9
+
+
+def _warm_select(
+    w,
+    delta,
+    hyb,
+    warm_seed,
+    memory,
+    global_fit,
+    eb_bounds,
+    gamma,
+    regularization,
+    weight_fun,
+    sym,
+    lo,
+    hi,
+    warm_accept_tol,
+    basin_memory,
+    prox,
+):
+    """Pick the warm-started fit among the previous basin, the remembered ones, its neighbours and the global one.
+
+    The candidates are the distinct local minima of
+    :func:`~rspt2spectra.bath_optimizer.get_v_and_eb_varpro_candidates`: the incumbent (the previous
+    fit, refined -- or with ``prox`` drawn towards where it was), every other basin in ``memory``
+    refined on this hybridization, and the minima one barrier away from the incumbent's along its
+    softest modes; plus the energies held exactly, and the global basin-hopping fit.
+
+    The incumbent is kept unless another candidate is cheaper by more than the relative margin
+    ``warm_accept_tol`` (``1`` never leaves it).  The margin for a basin the selection *left*
+    recently is ``warm_accept_tol * 2**departures``, so going back and forth between two basins
+    gets harder each time and a cycle A -> B -> A -> ... stops after a few calls.
+
+    ``memory`` is the previous call's ``{"basins": [free energies, ...], "departures": [...]}``
+    (``basins[0]`` is the incumbent, already ``warm_seed``) or ``None``; the returned dict carries
+    the updated one under ``"memory"`` (at most ``basin_memory`` basins, the chosen one first).
+    ``basin_memory = 0`` disables the memory and the neighbour search: the candidates are then the
+    refined and held previous fit and the global one, as before Dec 2026.
+    """
+    n_free = len(warm_seed)
+    remembered = []
+    departures = [0.0]
+    if memory is not None and basin_memory > 0:
+        past = list(memory.get("departures", []))
+        departures = [float(past[0]) if past else 0.0]
+        for i, stored in enumerate(memory.get("basins", [])[1:], start=1):
+            basin = np.sort(np.asarray(stored, dtype=float))
+            if len(basin) != n_free:
+                continue
+            remembered.append(np.clip(basin, lo, hi))
+            departures.append(float(past[i]) if i < len(past) else 0.0)
+    seeds = [warm_seed] + remembered
+    solve_args = (w, delta, hyb, warm_seed, eb_bounds, gamma, regularization, weight_fun, sym)
+    v_h, eb_h, C_h, c_h = get_v_and_eb_varpro_held(*solve_args)
+    found, landscape = get_v_and_eb_varpro_candidates(
+        w,
+        delta,
+        hyb,
+        seeds,
+        eb_bounds,
+        gamma,
+        regularization,
+        weight_fun,
+        sym,
+        neighbours=basin_memory > 0,
+        prox=prox,
+    )
+    incumbent = found[0]
+    g_eb, g_v, g_C, g_cost, g_free = global_fit
+    z, weight_array, W_mn = _varpro_setup(w, delta, weight_fun, 3)
+    g_key = basin_key(g_free, z, hyb, weight_array, W_mn, sym)
+
+    def past_departures(key):
+        """Departures of the remembered basin the minimum ``key`` (:func:`basin_key`) lies in (0 if new)."""
+        for cand in found:
+            if cand["seed"] is not None and same_basin(key, cand["key"], delta):
+                return departures[cand["seed"]]
+        return 0.0
+
+    # (status, source, fit, free energies, key, departures); the incumbent first.
+    candidates = [("refined", "previous basin", incumbent, incumbent["free"], incumbent["key"], departures[0])]
+    candidates.append(
+        (
+            "held",
+            "previous energies",
+            {"eb": eb_h, "v": v_h, "C": C_h, "cost": abs(c_h)},
+            warm_seed,
+            incumbent["key"],
+            departures[0],
+        )
+    )
+    # With ``prox`` the incumbent is the damped refinement, and its basin's own (undamped) minimum
+    # is found too.  That minimum is always cheaper; offering it -- or anything in its basin -- as an
+    # alternative would undo the damping.  It is the incumbent's basin, not a rival.
+    own_basin = [incumbent["key"]] + [cand["key"] for cand in found[1:] if cand["seed"] == 0]
+
+    def in_own_basin(key):
+        return any(same_basin(key, own, delta) for own in own_basin)
+
+    for cand in found[1:]:
+        if in_own_basin(cand["key"]):
+            continue
+        source = "remembered basin" if cand["seed"] is not None else "neighbour"
+        dep = departures[cand["seed"]] if cand["seed"] is not None else past_departures(cand["key"])
+        candidates.append(("switched", source, cand, cand["free"], cand["key"], dep))
+    if not in_own_basin(g_key) and not any(same_basin(g_key, c[4], delta) for c in candidates):
+        candidates.append(
+            (
+                "replaced",
+                "global search",
+                {"eb": g_eb, "v": g_v, "C": g_C, "cost": g_cost},
+                g_free,
+                g_key,
+                past_departures(g_key),
+            )
+        )
+
+    chosen = candidates[0]
+    cost_inc = chosen[2]["cost"]
+    best = cost_inc
+    for cand in candidates[1:]:
+        tol = warm_accept_tol * 2.0 ** cand[5]
+        if tol >= 1:
+            continue
+        cost = cand[2]["cost"]
+        # Leave the incumbent only for a candidate cheaper by more than its margin; among those, the cheapest.
+        if cost < cost_inc * (1 - tol) and cost < best:
+            chosen, best = cand, cost
+
+    left = chosen[0] not in ("refined", "held") and not in_own_basin(chosen[4])
+    # The memory: the chosen basin first, then the other distinct minima, cheapest first.
+    memory_out = None
+    if basin_memory > 0:
+        entries = [(chosen[3], chosen[4], chosen[5] if left else departures[0])]
+        if left:
+            entries.append((incumbent["free"], incumbent["key"], departures[0] + 1.0))
+        for cand in sorted(candidates, key=lambda c: c[2]["cost"]):
+            if len(entries) >= basin_memory:
+                break
+            if not any(same_basin(cand[4], key, delta) for _, key, _ in entries):
+                entries.append((cand[3], cand[4], cand[5]))
+        memory_out = {
+            "basins": [np.sort(np.asarray(e, dtype=float)).tolist() for e, _, _ in entries],
+            "departures": [DEPARTURE_DECAY * d for _, _, d in entries],
+        }
+    distinct = []
+    for cand in candidates:
+        if not any(same_basin(cand[4], other, delta) for other in distinct):
+            distinct.append(cand[4])
+    others = [c[2]["cost"] for c in candidates if not in_own_basin(c[4])]
+    fit = chosen[2]
+    outcome = {
+        "status": chosen[0],
+        "source": chosen[1],
+        "fit": (fit["eb"], fit["v"], fit["C"], fit["cost"]),
+        "cost held": abs(c_h),
+        "cost refined": incumbent["cost"],
+        "n minima": len(distinct),
+        "cost best other": min(others) if others else None,
+    }
+    if landscape is not None:
+        outcome["softest curvature"] = float(landscape.curvature[0])
+    if memory_out is not None:
+        outcome["memory"] = memory_out
+    return outcome

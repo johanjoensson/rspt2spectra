@@ -538,6 +538,13 @@ class BathFit:
     #: how a warm start was decided; ``None`` when a stored fit was used and nothing was fitted.
     warm_start_info: list = None
 
+    @property
+    def memory(self):
+        """Per inequivalent block, the basins the warm start remembers for the next call (or ``None``)."""
+        if self.warm_start_info is None:
+            return None
+        return [info.get("memory") for info in self.warm_start_info]
+
 
 def fit_bath(
     basis,
@@ -548,6 +555,7 @@ def fit_bath(
     *,
     stored_fit=None,
     previous_energies=None,
+    previous_memory=None,
     verbose=True,
     comm=None,
 ):
@@ -574,6 +582,10 @@ def fit_bath(
         ``options.freeze_bath_energies`` they are held fixed and only the hoppings are re-solved;
         otherwise the fit refines them locally (staying in their basin) unless a global
         search beats that by more than ``options.warm_tol``.
+    previous_memory : list of (dict or None), optional
+        The basins the previous fit remembered (:attr:`BathFit.memory`), energies translated like
+        ``previous_energies``.  Every one is refined again, next to the previous energies'
+        neighbours (``options.basin_memory``).
     verbose : bool
         Print the fitted levels.
     comm : mpi4py communicator, optional
@@ -609,6 +621,9 @@ def fit_bath(
             warm_start_info=warm_start_info,
             hyb_weight_rel_tol=options.hyb_tol,
             bath_alloc=options.bath_alloc,
+            memories=previous_memory if previous_energies is not None else None,
+            basin_memory=options.basin_memory,
+            prox=options.bath_prox,
         )
     for i in range(len(ebs_star)):
         if len(ebs_star[i]) == 0:

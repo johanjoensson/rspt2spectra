@@ -72,16 +72,17 @@ def test_warm_refit_stays_in_the_basin_across_a_near_tie(previous):
 def test_a_clearly_better_minimum_replaces_the_warm_fit(previous):
     cold, _ = _fit(1.3)
     eb, info = _fit(1.3, bath_guess=previous)
-    assert info["status"] == "replaced"
-    assert info["cost global"] < 0.95 * min(info["cost held"], info["cost refined"])
+    # Left the basin: found by the neighbour search ("switched") or by the global one ("replaced").
+    assert info["status"] in ("switched", "replaced")
+    assert info["cost best other"] < 0.95 * min(info["cost held"], info["cost refined"])
     np.testing.assert_allclose(np.sort(eb), np.sort(cold), atol=1e-6)
 
 
-@pytest.mark.parametrize(("tol", "s", "status"), [(0.0, 1.002, "replaced"), (1.0, 1.3, "refined")])
+@pytest.mark.parametrize(("tol", "s", "status"), [(0.0, 1.002, ("switched", "replaced")), (1.0, 1.3, ("refined",))])
 def test_the_margin_decides(previous, tol, s, status):
     # tol=0: the cheapest candidate wins. tol=1: the previous basin is never left.
     eb, info = _fit(s, bath_guess=previous, warm_accept_tol=tol)
-    assert info["status"] == status
+    assert info["status"] in status
     if tol == 1.0:
         np.testing.assert_allclose(np.sort(eb), np.sort(previous), atol=1e-2)
 

@@ -50,6 +50,14 @@ DEFAULT_ED_PROBE_DETS = 10_000
 #: kept unless another candidate is cheaper by more than this relative margin.
 DEFAULT_ED_SWITCH_MARGIN = 0.1
 
+#: The default ``basin_memory``: how many distinct local minima of each block's fit the warm start
+#: remembers across calls (the chosen one included).  Every call refines them all on the new
+#: hybridization, searches the incumbent's neighbourhood along its softest directions, and keeps the
+#: incumbent unless another is cheaper by more than ``warm_tol`` (more for a basin it recently left).
+#: ``0`` disables the memory and the neighbour search (the behaviour before Dec 2026).  See
+#: :func:`rspt2spectra.hyb_fit.fit_block`.
+DEFAULT_BASIN_MEMORY = 4
+
 #: How the pool of bath states is shared between the inequivalent blocks.  ``measured`` (the
 #: default since Dec 2026) splits it to minimize the blocks' relative fit error, each weighted by its
 #: orbital count and estimated from a cheap fit at every candidate count, so a broad block gets the
@@ -83,6 +91,12 @@ class FitOptions:
     #: The bath stays in the previous fit's basin (refined locally) unless a global search beats it
     #: by more than this relative margin (1 never leaves the basin).
     warm_tol: float = 0.05
+    #: Distinct local minima per block remembered across calls (see :data:`DEFAULT_BASIN_MEMORY`).
+    basin_memory: int = DEFAULT_BASIN_MEMORY
+    #: Proximal weight of the warm start: the previous basin is refined against
+    #: ``cost * (1 + bath_prox * sum(((e - e_prev) / delta)^2))``, which damps how far its energies
+    #: move per call (their soft directions most) and vanishes at a fixed point.  ``0`` (default) is off.
+    bath_prox: float = 0.0
     #: Tikhonov regularisation of the hopping amplitudes.
     gamma: float = 0.01
     #: Name in :data:`rspt2spectra.weight_functions.weight_functions`.
@@ -120,6 +134,10 @@ class FitOptions:
             )
         if not 0 <= self.warm_tol <= 1:
             raise ValueError(f"warm_tol must be between 0 and 1, got {self.warm_tol!r}")
+        if int(self.basin_memory) != self.basin_memory or self.basin_memory < 0:
+            raise ValueError(f"basin_memory must be a whole number of at least 0, got {self.basin_memory!r}")
+        if not np.isfinite(self.bath_prox) or self.bath_prox < 0:
+            raise ValueError(f"bath_prox must be a finite number that is not negative, got {self.bath_prox!r}")
         if self.freeze_bath_energies and not self.warm_start:
             raise ValueError(
                 "freeze_bath_energies and cold_fit contradict each other: freezing holds the previous "
@@ -168,6 +186,8 @@ _LABELS = (
     ("freeze_bath_energies", "Freeze bath energies"),
     ("warm_start", "Warm-start bath fit"),
     ("warm_tol", "Warm-start margin"),
+    ("basin_memory", "Remembered fit minima per block"),
+    ("bath_prox", "Warm-start proximal weight"),
     ("gamma", "Fit regularization gamma"),
     ("weight_function", "Fitting weight function"),
     ("weight", "Fitting weight factor"),
@@ -203,6 +223,8 @@ def _word(choices):
 #: Tokens that take the next token as a value, and how that value is read.
 _VALUED = {
     "warm_tol": ("warm_tol", _number),
+    "basin_memory": ("basin_memory", lambda option, token: int(_number(option, token))),
+    "bath_prox": ("bath_prox", _number),
     "gamma": ("gamma", _number),
     "weight": ("weight", _number),
     "weight_w0": ("weight_w0", _number),

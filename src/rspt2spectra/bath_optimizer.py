@@ -10,7 +10,7 @@ each step (VARPRO), followed by a joint SLSQP polish using the analytic
 Jacobian of `vectorized_cost_function`.
 """
 
-from dataclasses import replace
+from dataclasses import dataclass, replace
 
 import numpy as np
 from scipy.optimize import (
@@ -1096,22 +1096,43 @@ def _zero_model_cost(hyb, weight_array, W_mn):
 
 
 def _gap_cost_and_grad(grad_fun, z, hyb, weight_array, W_mn, sym):
-    """Wrap the reduced VARPRO cost and its gradient as a function of the gap vector."""
+    """Wrap the reduced VARPRO cost and its gradient as a function of the gap vector.
+
+    The cost is divided by :func:`_zero_model_cost`, so it is the *relative* error of the fit (the
+    empty model scores 1).  L-BFGS-B's ``ftol`` and ``gtol`` are absolute for a cost below 1, and a
+    fit's raw cost is ~1e-4 Ry^2: on the raw scale ``tol=1e-6`` stopped the refinement a few
+    tenths of a percent above the minimum, which along a soft direction is several ``delta`` away
+    from it (NiO, Dec 2026).  On the relative scale the same tolerance converges.
+    """
+    scale = _zero_model_cost(hyb, weight_array, W_mn)
+    inv = 1.0 / scale if scale > 0 else 1.0
 
     def _fg(p):
         eb = _gaps_to_eb(p)
         c, g, _, _ = grad_fun(eb, z, hyb, weight_array, W_mn, sym)
-        return float(c), _gaps_grad(g)
+        return float(c) * inv, _gaps_grad(g) * inv
 
     return _fg
 
 
-def _local_minimizer_kwargs(gap_bounds):
-    """Return the local minimizer used inside basin-hopping, and alone for a warm start."""
+#: L-BFGS-B tolerance (``ftol`` and ``gtol``) on the relative cost for a refinement whose minimum is
+#: kept or compared: converges to ~1e-4 Ry in the NiO eg minima (1e-6 stopped up to 2 delta short).
+REFINE_TOL = 1e-7
+
+#: The same for the quenches of the basin-hopping walk and the allocation proxy, which only have to
+#: tell basins apart: about five times cheaper per quench than `REFINE_TOL` there.
+SEARCH_TOL = 1e-5
+
+
+def _local_minimizer_kwargs(gap_bounds, tol=REFINE_TOL):
+    """Return the local minimizer used inside basin-hopping, and alone for a warm start.
+
+    Its objective is the relative cost of :func:`_gap_cost_and_grad`.
+    """
     return {
         "method": "L-BFGS-B",
         "jac": True,
-        "tol": 1e-6,
+        "tol": tol,
         "options": {"maxiter": 500},
         "bounds": gap_bounds,
     }
@@ -1171,9 +1192,7 @@ def _dead_poles(v):
     return np.flatnonzero(weight < DEAD_POLE_REL_TOL * weight.max())
 
 
-def _finish_gap_fit(
-    gap_x, z, hyb, gamma, regularization, weight_array, W_mn, sym, gap_bounds, delta, local_fg
-):
+def _finish_gap_fit(gap_x, z, hyb, gamma, regularization, weight_array, W_mn, sym, gap_bounds, delta, local_fg):
     """Turn a converged gap vector into the returned fit: repair, polish, re-seat dead poles.
 
     1. :func:`_pin_into_window` brings stray top poles back without moving the others.
@@ -1297,6 +1316,260 @@ def get_v_and_eb_varpro_held(
     )
 
 
+#: Two local minima are the same basin when no free bath energy differs by more than this fraction
+#: of the broadening.  Converged refinements of one basin agree to ~1e-4 Ry; distinct NiO eg minima
+#: were 4-5 delta apart.
+SAME_BASIN_FRACTION = 0.25
+
+#: The cost rise (relative) a neighbour-search kick climbs along a Hessian mode: about the cost gap
+#: between the near-degenerate minima seen in practice (0.1-7 %, NiO Dec 2026), so a kick reaches
+#: past the barrier into the next basin without leaving the region.
+NEIGHBOUR_COST_RISE = 0.1
+
+#: How many of the softest Hessian modes the neighbour search kicks along (both ways).
+NEIGHBOUR_MODES = 3
+
+
+#: Two minima whose fitted hybridizations differ by less than this (the weighted mean-square
+#: difference, relative to the empty model's cost) are the same bath.  A weak pole in an empty
+#: region moves along a flat direction without changing the model (~1e-5); the distinct NiO eg minima
+#: differ by 4-6e-2, as much as each differs from the hybridization.
+SAME_MODEL_TOL = 1e-3
+
+
+def same_basin(a, b, delta):
+    """Whether two local minima are the same basin.
+
+    ``a`` and ``b`` are sorted bath energies, or keys from :func:`basin_key`.  Energies: the counts
+    must agree and no pole may be further than ``SAME_BASIN_FRACTION * delta`` from its partner,
+    each displacement scaled by ``sqrt`` of the larger of the two relative residue weights (a weak
+    pole sits almost anywhere at the same cost, so where it sits does not tell minima apart).  Two
+    keys are also the same basin when their fitted hybridizations differ by less than
+    `SAME_MODEL_TOL`: the impurity sees nothing else.
+    """
+    key_a = a if isinstance(a, dict) else None
+    key_b = b if isinstance(b, dict) else None
+    e_a = key_a["energies"] if key_a else np.sort(np.asarray(a, dtype=float))
+    e_b = key_b["energies"] if key_b else np.sort(np.asarray(b, dtype=float))
+    w_a = key_a["weights"] if key_a else np.ones_like(e_a)
+    w_b = key_b["weights"] if key_b else np.ones_like(e_b)
+    if e_a.shape == e_b.shape:
+        scale = np.sqrt(np.maximum(w_a, w_b))
+        if np.max(np.abs(e_a - e_b) * scale, initial=0.0) <= SAME_BASIN_FRACTION * delta:
+            return True
+    if key_a and key_b:
+        return bool(np.sum(np.abs(key_a["model"] - key_b["model"]) ** 2) <= SAME_MODEL_TOL)
+    return False
+
+
+def basin_key(e_free, z, hyb, weight_array, W_mn, sym):
+    """Identify the minimum at the free energies ``e_free``, for :func:`same_basin`.
+
+    A dict: the sorted ``energies``, their residue ``weights`` relative to the strongest pole (all
+    ones for a mirrored bath), and the fitted ``model``, scaled so that the summed squared difference
+    of two models is their weighted mean-square difference relative to the empty model's cost.
+    """
+    e_free = np.sort(np.asarray(e_free, dtype=float))
+    _, _, V, C = _varpro_cost_and_full_grad(e_free, z, hyb, weight_array, W_mn, sym)
+    A = np.einsum("kai,kaj->kij", np.conj(V), V)
+    model = np.einsum("mk,kij->mij", 1.0 / (z[:, None] - expand_eb(e_free, sym)[None, :]), A) + C[None]
+    scale = _zero_model_cost(hyb, weight_array, W_mn)
+    model = model * np.sqrt(0.5 * weight_array[:, None, None] / (model.size * (scale if scale > 0 else 1.0)))
+    if sym.particle_hole or len(e_free) == 0:
+        weights = np.ones(len(e_free))
+    else:
+        weights = np.einsum("kij,kij->k", np.conj(V), V).real
+        weights = weights / weights.max() if weights.max() > 0 else np.ones(len(e_free))
+    return {"energies": e_free, "weights": weights, "model": model}
+
+
+def _pole_weights(e_free, z, hyb, weight_array, W_mn, sym):
+    """Residue weight of each free energy, relative to the strongest (all ones for a mirrored bath)."""
+    return basin_key(e_free, z, hyb, weight_array, W_mn, sym)["weights"]
+
+
+def _gap_hessian(fg, x, gap_bounds, h=1e-4):
+    """Hessian of ``fg``'s cost at the gap vector ``x``, by differences of its analytic gradient.
+
+    Central differences, one-sided where ``x`` sits on a bound; symmetrized.
+    """
+    n = len(x)
+    H = np.empty((n, n))
+    for i in range(n):
+        lo, hi = gap_bounds[i]
+        up = min(x[i] + h, hi) if hi is not None else x[i] + h
+        down = max(x[i] - h, lo) if lo is not None else x[i] - h
+        if up - down <= 0:
+            H[:, i] = 0.0
+            continue
+        xp, xm = np.array(x, dtype=float), np.array(x, dtype=float)
+        xp[i], xm[i] = up, down
+        H[:, i] = (fg(xp)[1] - fg(xm)[1]) / (up - down)
+    return 0.5 * (H + H.T)
+
+
+@dataclass
+class Landscape:
+    """How flat the fit's cost is around a minimum, in the free bath energies.
+
+    ``curvature`` holds the Hessian eigenvalues of the relative cost in *energy* coordinates,
+    ascending, scaled to ``lambda * delta^2 / (2 * cost)``: the relative cost rise of a ``delta``
+    move along each mode.  A value well below the call-to-call change of the hybridization's cost
+    means the minimum moves by several ``delta`` along that mode from one call to the next.
+    ``modes`` are the matching eigenvectors (columns), in energy coordinates.
+    """
+
+    cost: float
+    curvature: np.ndarray
+    modes: np.ndarray
+
+
+def landscape_probe(fg, x, gap_bounds, delta, live=None):
+    """Probe the :class:`Landscape` of ``fg`` (relative cost on gap vectors) at the minimum ``x``.
+
+    ``live`` (boolean, per energy) restricts it to the poles that carry residue: a dead pole's
+    direction is exactly flat and says nothing about the fit.  Its modes are zero on the dead poles.
+    """
+    cost = float(fg(x)[0])
+    H_gap = _gap_hessian(fg, x, gap_bounds)
+    # e = L p with L lower-triangular ones, so H_e = L^-T H_p L^-1 (L^-1 is the difference operator).
+    n = len(x)
+    L_inv = np.eye(n) - np.eye(n, k=-1)
+    H_e = L_inv.T @ H_gap @ L_inv
+    idx = np.arange(n) if live is None or not np.any(live) else np.flatnonzero(live)
+    lam, U_live = np.linalg.eigh(0.5 * (H_e + H_e.T)[np.ix_(idx, idx)])
+    U = np.zeros((n, len(idx)))
+    U[idx] = U_live
+    rel = lam * delta**2 / (2 * cost) if cost > 0 else lam
+    return Landscape(cost=cost, curvature=rel, modes=U)
+
+
+def neighbour_starts(fg, x, gap_bounds, delta, w_min, w_max, landscape=None):
+    """Gap vectors one barrier away from the minimum ``x``, along its softest modes.
+
+    For each of the `NEIGHBOUR_MODES` softest Hessian modes (energy coordinates), both ways, the
+    energies move by ``s``, ``2s`` and ``4s``, where ``s`` is the distance along which the quadratic
+    model of the cost rises by `NEIGHBOUR_COST_RISE` -- each clamped to ``[2*delta, window/4]`` --
+    and are repaired into the window.  The ladder is there because the valleys are far from
+    quadratic: in NiO's eg block the neighbouring minimum lay 6 delta away along the softest mode,
+    behind a barrier of only 3 % at 2.4 delta, where the quadratic model predicts 13 %.
+    Quenching these finds the near-degenerate minima beside ``x``, which basin-hopping's random
+    walk misses.  Deterministic: no random numbers, the same starts on every rank.
+    """
+    if landscape is None:
+        landscape = landscape_probe(fg, x, gap_bounds, delta)
+    e0 = _gaps_to_eb(np.asarray(x, dtype=float))
+    width = w_max - w_min
+    starts = []
+    for k in range(min(NEIGHBOUR_MODES, len(landscape.curvature))):
+        rel = landscape.curvature[k]
+        base = np.sqrt(NEIGHBOUR_COST_RISE / rel) * delta if rel > 0 else np.inf
+        steps = sorted({float(np.clip(f * base, 2 * delta, max(width / 4, 2 * delta))) for f in (1, 2, 4)})
+        for step in steps:
+            for sign in (1.0, -1.0):
+                e = np.sort(e0 + sign * step * landscape.modes[:, k])
+                starts.append(_repair_gaps(_eb_to_gaps(e, delta), w_min, w_max, delta))
+    return starts
+
+
+def get_v_and_eb_varpro_candidates(
+    w,
+    delta,
+    hyb,
+    seeds,
+    eb_restrictions,
+    gamma,
+    regularization,
+    weight_function,
+    sym,
+    max_moment=3,
+    neighbours=True,
+    prox=0.0,
+):
+    """Find the distinct local minima reached from ``seeds`` and from the first seed's neighbours.
+
+    ``seeds`` is a list of ``(n_eb,)`` free-energy sets; the first is the incumbent (the previous
+    fit).  Each is refined by the local minimizer (as :func:`get_v_and_eb_varpro_local`); with
+    ``neighbours`` the incumbent's minimum is probed (:func:`landscape_probe`) and the starts of
+    :func:`neighbour_starts` are quenched too.  Endpoints in the same basin (:func:`same_basin` on
+    their :func:`basin_key`) are merged, keeping the first.  Each distinct endpoint is finished like every other fit
+    (:func:`_finish_gap_fit`), so all costs are comparable.
+
+    ``prox`` (relative cost per ``delta^2`` of displacement, 0 = off) refines the *incumbent*
+    against ``cost + prox * cost(seed) * sum(((e - e_seed) / delta)^2)``, and holds its energies
+    in the final polish.  At a fixed point of the DMFT loop ``e = e_seed`` and the term vanishes,
+    so it changes how the loop gets there, not where it ends.
+
+    Draws no random numbers.  Returns ``(candidates, landscape)``: ``candidates`` is a list of
+    dicts with ``eb`` (full pole set), ``v``, ``C``, ``cost``, ``free`` (the free energies after
+    the local minimization), ``key`` (its :func:`basin_key`, what :func:`same_basin` compares),
+    ``seed`` (index into ``seeds``, or ``None`` for a neighbour start);
+    the first candidate comes from the incumbent.  ``landscape`` is the incumbent's
+    :class:`Landscape` (``None`` without ``neighbours``).
+    """
+    z, weight_array, W_mn = _varpro_setup(w, delta, weight_function, max_moment)
+    lo, hi = free_window(*eb_restrictions[0], delta, sym)
+    n_eb = len(seeds[0])
+    gap_bounds = _gap_bounds(lo, hi, n_eb, delta)
+    fg = _gap_cost_and_grad(_varpro_cost_and_full_grad, z, hyb, weight_array, W_mn, sym)
+    polish_args = (z, hyb, gamma, regularization, weight_array, W_mn, sym, gap_bounds)
+
+    def quench(x0, objective=fg):
+        res = minimize(objective, x0, **_local_minimizer_kwargs(gap_bounds))
+        return _pin_into_window(res.x, lo, hi, delta)
+
+    def live(x):
+        return _pole_weights(_gaps_to_eb(x), z, hyb, weight_array, W_mn, sym) >= DEAD_POLE_REL_TOL
+
+    endpoints = []  # (gap vector, seed index, held polish, basin key)
+
+    def add(x, seed, held=False):
+        key = basin_key(_gaps_to_eb(x), z, hyb, weight_array, W_mn, sym)
+        if any(same_basin(key, other_key, delta) for *_, other_key in endpoints):
+            return
+        endpoints.append((x, seed, held, key))
+
+    seed_gaps = [_repair_gaps(_eb_to_gaps(np.sort(np.asarray(s, dtype=float)), delta), lo, hi, delta) for s in seeds]
+    x_inc = seed_gaps[0]
+    if prox > 0:
+        e_anchor = _gaps_to_eb(x_inc)
+        weight = prox * fg(x_inc)[0] / delta**2
+
+        def prox_fg(p):
+            c, g = fg(p)
+            d = _gaps_to_eb(p) - e_anchor
+            return c + weight * float(d @ d), g + _gaps_grad(2 * weight * d)
+
+        add(quench(x_inc, prox_fg), 0, held=True)
+    else:
+        add(quench(x_inc), 0)
+    landscape = None
+    x_min = endpoints[0][0]
+    if neighbours:
+        # Probe the unpenalized landscape at the incumbent's own (unpenalized) minimum.
+        if prox > 0:
+            x_min = quench(x_inc)
+        landscape = landscape_probe(fg, x_min, gap_bounds, delta, live=live(x_min))
+        if prox > 0:
+            add(x_min, 0)
+    for i, x0 in enumerate(seed_gaps[1:], start=1):
+        add(quench(x0), i)
+    if neighbours:
+        for x0 in neighbour_starts(fg, x_min, gap_bounds, delta, lo, hi, landscape):
+            add(quench(x0), None)
+
+    candidates = []
+    for x, seed, held, key in endpoints:
+        if held:
+            v, eb, C, cost = _gap_slsqp_polish(x, *polish_args, fixed_energies=True)
+        else:
+            v, eb, C, cost = _finish_gap_fit(x, *polish_args, delta, fg)
+        candidates.append(
+            {"eb": eb, "v": v, "C": C, "cost": abs(cost), "free": _gaps_to_eb(x), "key": key, "seed": seed}
+        )
+    return candidates, landscape
+
+
 def get_v_and_eb_varpro_basin_hopping(
     w,
     delta,
@@ -1311,6 +1584,7 @@ def get_v_and_eb_varpro_basin_hopping(
     full_gradient=True,
     rng=None,
     optimize_bath_energies=True,
+    niter=150,
 ):
     """Fit bath energies with VARPRO basin-hopping.
 
@@ -1342,6 +1616,9 @@ def get_v_and_eb_varpro_basin_hopping(
     ``sym`` is the block's :class:`rspt2spectra.symmetries.BlockSymmetry`.  With
     particle-hole symmetry ``ebs`` holds only the positive half of the bath and
     the returned energies are the full mirrored set.
+
+    ``niter``: hops of the walk.  A warm start with a basin memory needs fewer: the minima near the
+    previous bath are searched deterministically there, and the walk is only a backstop.
     """
     grad_fun = _varpro_cost_and_full_grad if full_gradient else _varpro_cost_and_grad
     n_eb = ebs.shape[1]
@@ -1380,6 +1657,9 @@ def get_v_and_eb_varpro_basin_hopping(
     initial_costs = np.array(
         [_varpro_cost_and_grad(_gaps_to_eb(p), z, hyb, weight_array, W_mn, sym)[0] for p in gap_seeds]
     )
+    # The hops run on the relative cost of `_gap_cost_and_grad`: put T on that scale.
+    scale = _zero_model_cost(hyb, weight_array, W_mn)
+    initial_costs = initial_costs / (scale if scale > 0 else 1.0)
     mean_cost = np.mean(initial_costs)
     stddev_cost = np.std(initial_costs)
     T = max(stddev_cost, 1e-3 * abs(mean_cost))
@@ -1399,9 +1679,9 @@ def get_v_and_eb_varpro_basin_hopping(
     res = basinhopping(
         _fg,
         x0,
-        niter=150,
+        niter=niter,
         T=T,
-        minimizer_kwargs=_local_minimizer_kwargs(gap_bounds),
+        minimizer_kwargs=_local_minimizer_kwargs(gap_bounds, tol=SEARCH_TOL),
         accept_test=_in_window_test(hi),
         disp=False,
         rng=rng,
