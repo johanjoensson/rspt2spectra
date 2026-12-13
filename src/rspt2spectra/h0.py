@@ -199,7 +199,8 @@ def bath_fit_fingerprint(basis, w, eim, n_baths, options):
 
     ``basis.fingerprint`` covers the hybridization and the basis choice; this adds what
     :func:`fit_bath` itself is told: the number of bath states, the real-axis mesh and its
-    broadening, the regularisation, the weight function and the fit window.  A caller that reuses a
+    broadening, the regularisation, the weight function, the fit window and how the bath states
+    are shared between the blocks.  A caller that reuses a
     stored fit compares this one, so a changed ``nBaths`` or ``gamma`` is never answered with the
     old fit.
     """
@@ -216,6 +217,7 @@ def bath_fit_fingerprint(basis, w, eim, n_baths, options):
                 float(options.weight_w0),
                 bool(options.fit_unocc),
                 float(options.hyb_tol),
+                options.bath_alloc,
             )
         ).encode()
     ).hexdigest()
@@ -606,6 +608,7 @@ def fit_bath(
             warm_accept_tol=options.warm_tol,
             warm_start_info=warm_start_info,
             hyb_weight_rel_tol=options.hyb_tol,
+            bath_alloc=options.bath_alloc,
         )
     for i in range(len(ebs_star)):
         if len(ebs_star[i]) == 0:

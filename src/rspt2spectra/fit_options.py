@@ -50,6 +50,15 @@ DEFAULT_ED_PROBE_DETS = 10_000
 #: kept unless another candidate is cheaper by more than this relative margin.
 DEFAULT_ED_SWITCH_MARGIN = 0.1
 
+#: How the pool of bath states is shared between the inequivalent blocks.  ``measured`` (the
+#: default since Dec 2026) splits it to minimize the blocks' relative fit error, each weighted by its
+#: orbital count and estimated from a cheap fit at every candidate count, so a broad block gets the
+#: poles it needs to be resolved at the broadening; ``weight`` shares it in proportion to the
+#: integrated hybridization weight (the behaviour before), which starves a broad, weak band (NiO
+#: t2g: 7 poles over 0.68 Ry against eg's 15 over 0.46 Ry).  See
+#: :func:`rspt2spectra.hyb_fit.get_state_per_inequivalent_block`.
+BATH_ALLOC_MODES = ("measured", "weight")
+
 #: Bath geometries :func:`rspt2spectra.edchain.build_H_bath_v` can build.
 BATH_GEOMETRIES = ("star", "chain", "linked_chain", "peeled_linked_chain")
 
@@ -90,6 +99,8 @@ class FitOptions:
     #: Blocks whose hybridization weight in the fit window is below this fraction of the strongest
     #: block's get no bath states and do not enlarge the pool; ``0`` covers any positive weight.
     hyb_tol: float = DEFAULT_HYB_TOL
+    #: One of :data:`BATH_ALLOC_MODES`: how the bath-state pool is shared between the blocks.
+    bath_alloc: str = "measured"
     #: One of :data:`ED_BASIS_MODES`.
     ed_basis: str = "measured"
     #: ``ed_basis measured``: the Coulomb-term ceiling of a candidate, relative to the caller's tensor.
@@ -118,6 +129,8 @@ class FitOptions:
             raise ValueError(f"symm_prec must be a finite number that is not negative, got {self.symm_prec!r}")
         if not np.isfinite(self.hyb_tol) or not 0 <= self.hyb_tol < 1:
             raise ValueError(f"hyb_tol must be at least 0 and below 1, got {self.hyb_tol!r}")
+        if self.bath_alloc not in BATH_ALLOC_MODES:
+            raise ValueError(f"bath_alloc must be one of {', '.join(BATH_ALLOC_MODES)}, got {self.bath_alloc!r}")
         if self.ed_basis not in ED_BASIS_MODES:
             raise ValueError(f"ed_basis must be one of {', '.join(ED_BASIS_MODES)}, got {self.ed_basis!r}")
         if np.isnan(self.u_densify) or self.u_densify < 1:
@@ -162,6 +175,7 @@ _LABELS = (
     ("symm_prec", "Neglected coupling (relative)"),
     ("u_densify", "Max. Coulomb densification"),
     ("hyb_tol", "Min. hybridization weight (rel.)"),
+    ("bath_alloc", "Bath-state allocation"),
     ("ed_basis", "ED basis"),
     ("u_ceiling", "ED basis Coulomb ceiling (measured)"),
     ("ed_probe_dets", "ED basis probe determinants"),
@@ -196,6 +210,7 @@ _VALUED = {
     "symmetry_prec": ("symm_prec", _number),
     "u_densify": ("u_densify", _number),
     "hyb_tol": ("hyb_tol", _number),
+    "bath_alloc": ("bath_alloc", _word(BATH_ALLOC_MODES)),
     "ed_basis": ("ed_basis", _word(ED_BASIS_MODES)),
     "u_ceiling": ("u_ceiling", _number),
     "ed_probe_dets": ("ed_probe_dets", lambda option, token: int(_number(option, token))),

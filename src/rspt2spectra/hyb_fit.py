@@ -21,10 +21,20 @@ except (
     MPI = None
 import numpy as np
 import scipy as sp
+from scipy.optimize import minimize
 from scipy.signal import find_peaks, peak_widths
 
 from .bath_optimizer import (
+    _eb_to_gaps,
+    _gap_bounds,
+    _gap_cost_and_grad,
+    _gaps_to_eb,
+    _local_minimizer_kwargs,
     _max_bath_states,
+    _pin_into_window,
+    _varpro_cost_and_full_grad,
+    _varpro_setup,
+    _zero_model_cost,
     free_window,
     get_v_and_eb_varpro_basin_hopping,
     get_v_and_eb_varpro_held,
@@ -97,6 +107,21 @@ def _print_symmetries(block_structure, syms):
         print(f"  {block_structure.blocks[block_i]!s:<{width}} : {describe(sym)}")
 
 
+def _print_allocation(block_structure, report):
+    """Print the ``bath_alloc measured`` split: each block's relative error at and around its count."""
+    if report.get("mode") != "measured":
+        return
+    kept = " (kept the previous split)" if report["kept previous"] else ""
+    print(f"Bath allocation (measured, pool {report['pool']} bath orbitals){kept}")
+    print("  relative fit error estimate at n-1 / n / n+1 pole levels")
+    for i, (n, curve) in report["blocks"].items():
+        cells = []
+        for m in (n - 1, n, n + 1):
+            cells.append(f"{curve[m - 1]:.4f}" if 1 <= m <= len(curve) else "   -  ")
+        orbitals = block_structure.blocks[block_structure.inequivalent_blocks[i]]
+        print(f"  {orbitals!s:<12} n = {n:>3}  :  {' / '.join(cells)}")
+
+
 def _print_peaks(positions, left, right, scores):
     """Print the detected hybridization peaks and their seeding scores."""
     if len(positions) == 0:
@@ -156,6 +181,7 @@ def fit_hyb(
     warm_accept_tol=DEFAULT_WARM_ACCEPT_TOL,
     warm_start_info=None,
     hyb_weight_rel_tol=HYB_WEIGHT_REL_TOL,
+    bath_alloc="measured",
 ):
     """Fit bath energies and hoppings to the hybridization function.
 
@@ -209,6 +235,10 @@ def fit_hyb(
         describing the warm-start outcome (see :func:`fit_block`).
     hyb_weight_rel_tol : float
         Blocks weaker than this fraction of the strongest do not hybridize (see :data:`HYB_WEIGHT_REL_TOL`).
+    bath_alloc : {"measured", "weight"}
+        How the pool of bath states is shared between the blocks (see
+        `get_state_per_inequivalent_block`).  Under ``measured`` the pole counts of ``ebs_guess``
+        are kept unless another split is better by more than ``warm_accept_tol``.
 
     Returns
     -------
@@ -277,16 +307,35 @@ def fit_hyb(
         optimize_bath_energies=optimize_bath_energies,
         ebs_guess=ebs_guess,
     )
-    states_per_inequivalent_block = get_state_per_inequivalent_block(
-        block_structure,
-        bath_states_per_orbital,
-        hyb[mask, :, :],
-        w[mask],
-        weight_fun,
-        delta,
-        syms=syms,
-        rel_tol=hyb_weight_rel_tol,
-    )
+    # Pole levels of the warm-start bath, counted the way `fit_block` counts its guess.
+    previous_levels = None
+    if ebs_guess is not None and optimize_bath_energies:
+        previous_levels = [len(np.unique(np.asarray(e, dtype=float))) or None for e in ebs_guess]
+    allocation = {}
+
+    def _allocate():
+        return get_state_per_inequivalent_block(
+            block_structure,
+            bath_states_per_orbital,
+            hyb[mask, :, :],
+            w[mask],
+            weight_fun,
+            delta,
+            syms=syms,
+            rel_tol=hyb_weight_rel_tol,
+            mode=bath_alloc,
+            previous=previous_levels,
+            keep_tol=warm_accept_tol,
+            report=allocation,
+        )
+
+    # The measured split runs local fits: do it once and hand every rank the same counts.
+    if comm is None:
+        states_per_inequivalent_block = _allocate()
+    else:
+        states_per_inequivalent_block, allocation = comm.bcast(
+            (_allocate(), allocation) if comm.rank == 0 else None, root=0
+        )
     # An odd state count on a mirrored bath needs one unpaired pole at E_F.
     # `zero_pole` is deliberately not set here: `fit_block` is the only place that
     # knows the final state count, after its own window cap, and deriving it in
@@ -294,6 +343,7 @@ def fit_hyb(
     # pole set comes from the caller, so `_detect_symmetries` settles it there.
     if verbose:
         _print_symmetries(block_structure, syms)
+        _print_allocation(block_structure, allocation)
 
     # Do the fit
     for inequivalent_block_i, block_i in enumerate(block_structure.inequivalent_blocks):
@@ -528,17 +578,35 @@ def get_state_per_inequivalent_block(
     delta,
     syms=None,
     rel_tol=HYB_WEIGHT_REL_TOL,
+    mode="weight",
+    previous=None,
+    keep_tol=0.0,
+    report=None,
 ):
     """Distribute a pool of bath states across the inequivalent blocks.
 
     The user parameter ``bath_states_per_orbital`` (B) is the average number of bath
     orbitals per hybridizing impurity orbital: the pool is ``B * n_orbitals`` bath
-    orbitals, shared between the blocks in proportion to their hybridization weight
-    (equivalent copies included).  A pole level of an n-orbital block costs n bath
-    orbitals, so a block's share is divided by its size to give its number of pole
-    levels.  The bath size therefore does not depend on how finely the orbitals are
-    partitioned: with equal weight per orbital every block gets ``B`` pole levels,
-    whatever its size.  Two guards make the split sensible:
+    orbitals.  A pole level of an n-orbital block costs n bath orbitals per copy, so
+    a block family (the block and its equivalent copies) pays its orbital count per
+    level.  ``mode`` says how the pool is shared (:data:`FitOptions.bath_alloc`):
+
+    * ``"weight"``: in proportion to the hybridization weight (equivalent copies
+      included).  With equal weight per orbital every block gets ``B`` pole levels,
+      whatever its size, so the bath size does not depend on how finely the orbitals
+      are partitioned.  The number of poles a band needs is set by its width over the
+      broadening, not by its weight, though, so a broad, weak band is starved (NiO
+      t2g: 7 levels over 0.68 Ry, eg 15 over 0.46 Ry, relative errors 0.31 and 0.16).
+    * ``"measured"``: so as to minimize ``sum_i n_orbitals_i * r_i(n_i)``, with
+      ``r_i(n)`` the relative fit error of block ``i`` with ``n`` levels estimated by
+      :func:`allocation_error_curve` (at most :data:`MEASURED_MAX_LEVELS_PER_B` times
+      ``B`` levels are explored per block).  The split is exact (:func:`_split_pool`).
+      ``previous`` (levels per inequivalent block, ``None`` where unknown) is kept
+      unless the best split's objective is lower by more than the relative margin
+      ``keep_tol``.  With a single hybridizing block there is nothing to split.
+      ``report``, a dict, receives the curves and the outcome.
+
+    Two guards make the split sensible:
 
     * **Coverage.** Every block that hybridizes at all gets at least one pole
       level, so a weak block is never silently dropped by the weighting/rounding.
@@ -598,9 +666,33 @@ def get_state_per_inequivalent_block(
     family_weight = average_weight_per_inequivalent_block * block_sizes
     total_weight = np.sum(family_weight)
 
-    # Pool of B bath orbitals per hybridizing impurity orbital, shared out by weight; a
-    # family's share of bath orbitals, divided by its orbital count, is its pole levels.
+    # Pool of B bath orbitals per hybridizing impurity orbital; a pole level of a family costs
+    # its orbital count, so a family's share of bath orbitals divided by that is its levels.
     pool = bath_states_per_orbital * int(np.sum(orbitals_per_family[hybridizing]))
+    if syms is None:
+        caps = np.full(n_blocks, _max_bath_states(w[0], w[-1], delta))
+    else:
+        caps = np.array([max_bath_states(w[0], w[-1], delta, sym) for sym in syms])
+
+    if mode not in ("weight", "measured"):
+        raise ValueError(f"bath_alloc must be 'measured' or 'weight', got {mode!r}")
+    if mode == "measured" and np.count_nonzero(hybridizing) > 1:
+        return _measured_split(
+            [hyb[np.ix_(range(hyb.shape[0]), blocks[b], blocks[b])] for b in inequivalent_blocks],
+            hybridizing,
+            orbitals_per_family,
+            caps,
+            pool,
+            bath_states_per_orbital,
+            w,
+            weight_fun,
+            delta,
+            syms,
+            previous,
+            keep_tol,
+            report,
+        )
+
     if total_weight > 0:
         states = np.round(pool * family_weight / total_weight / orbitals_per_family).astype(int)
     else:
@@ -612,11 +704,165 @@ def get_state_per_inequivalent_block(
     states[hybridizing] = np.maximum(states[hybridizing], 1)
 
     # Window cap: never request more states than reasonably fit in the window.
-    if syms is None:
-        np.clip(states, 0, _max_bath_states(w[0], w[-1], delta), out=states)
+    return np.minimum(states, caps)
+
+
+#: ``bath_alloc measured`` explores at most this many times ``B`` pole levels for one block: past
+#: that the split is lopsided enough that the ED cost, not the fit, should decide.
+MEASURED_MAX_LEVELS_PER_B = 3
+
+
+def _quantile_energies(block_hyb, w, weight_array, n, delta):
+    """``n`` bath energies at the quantile midpoints of the block's weighted spectral trace.
+
+    Separated by at least ``delta`` and kept inside the window (:func:`_pin_into_window`).
+    """
+    trace = np.clip(-np.imag(np.einsum("wii->w", block_hyb)), 0.0, None) * weight_array
+    cdf = np.concatenate([[0.0], np.cumsum(0.5 * (trace[1:] + trace[:-1]) * np.diff(w))])
+    if cdf[-1] <= 0:
+        eb = np.linspace(w[0], w[-1], n + 2)[1:-1]
     else:
-        caps = np.array([max_bath_states(w[0], w[-1], delta, sym) for sym in syms])
-        states = np.minimum(states, caps)
+        eb = np.interp((np.arange(n) + 0.5) / n, cdf / cdf[-1], w)
+    return _gaps_to_eb(_pin_into_window(_eb_to_gaps(eb, delta), w[0], w[-1], delta))
+
+
+def allocation_error_curve(block_hyb, w, weight_fun, delta, sym, n_max):
+    """Relative fit error of one block with ``1..n_max`` pole levels: the ``measured`` proxy.
+
+    For every count the poles start at the quantiles of the block's weighted spectral trace and
+    are refined by the same local minimizer basin-hopping runs at each hop, on the reduced VARPRO
+    cost; residues and constant are solved for exactly.  The cost is divided by the cost of the
+    empty model, so blocks of different weight compare on the same scale, and the curve is made
+    non-increasing (``n`` poles can always do what fewer did, with zero residues).  A mirrored
+    (particle-hole) block is estimated without the mirror: the proxy only has to rank counts.
+
+    It costs one local minimization per count (about 0.1 s for a few tens of poles), against the
+    150 hops of every basin-hopping fit, and draws no random numbers, so every MPI rank agrees.
+
+    Returns
+    -------
+    (n_max,) np.ndarray
+        Entry ``k`` is the relative error with ``k + 1`` pole levels.
+    """
+    sym = replace(sym, particle_hole=False, zero_pole=False)
+    z, weight_array, W_mn = _varpro_setup(w, delta, weight_fun, 3)
+    scale = _zero_model_cost(block_hyb, weight_array, W_mn)
+    if scale <= 0:
+        return np.zeros(n_max)
+    fg = _gap_cost_and_grad(_varpro_cost_and_full_grad, z, block_hyb, weight_array, W_mn, sym)
+    curve = np.empty(n_max)
+    for k in range(n_max):
+        n = k + 1
+        x0 = _eb_to_gaps(_quantile_energies(block_hyb, w, weight_array, n, delta), delta)
+        res = minimize(fg, x0, **_local_minimizer_kwargs(_gap_bounds(w[0], w[-1], n, delta)))
+        cost = fg(x0)[0]
+        if np.sum(res.x) <= w[-1] and np.isfinite(res.fun):
+            cost = min(cost, res.fun)
+        curve[k] = cost / scale
+    return np.minimum.accumulate(curve)
+
+
+def _split_pool(curves, orbitals, pool):
+    """Pole levels per family minimizing ``sum_i orbitals_i * curves[i][n_i - 1]`` within ``pool``.
+
+    Every family takes at least one level (the coverage floor) and at most ``len(curves[i])``; a
+    level of family ``i`` costs ``orbitals[i]`` bath orbitals.  Exact (a knapsack over the bath
+    orbitals spent), so a curve that is flat for a while and then drops is not missed the way a
+    greedy split would miss it.  Among equal objectives the smaller bath wins.  ``None`` when the
+    pool cannot give every family its floor.
+    """
+    n_fam = len(curves)
+    best = np.full(pool + 1, np.inf)
+    best[0] = 0.0
+    choice = np.zeros((n_fam, pool + 1), dtype=int)
+    for i, (curve, cost) in enumerate(zip(curves, orbitals, strict=True)):
+        new = np.full(pool + 1, np.inf)
+        for n, err in enumerate(curve, start=1):
+            spend = n * cost
+            if spend > pool:
+                break
+            cand = np.full(pool + 1, np.inf)
+            cand[spend:] = best[: pool + 1 - spend] + cost * err
+            better = cand < new
+            new[better] = cand[better]
+            choice[i, better] = n
+        best = new
+    if not np.isfinite(best).any():
+        return None
+    spent = int(np.argmin(best))  # the first of equal minima: the smallest bath
+    levels = np.zeros(n_fam, dtype=int)
+    for i in range(n_fam - 1, -1, -1):
+        levels[i] = choice[i, spent]
+        spent -= levels[i] * orbitals[i]
+    return levels
+
+
+def _measured_split(
+    block_hybs,
+    hybridizing,
+    orbitals_per_family,
+    caps,
+    pool,
+    bath_states_per_orbital,
+    w,
+    weight_fun,
+    delta,
+    syms,
+    previous,
+    keep_tol,
+    report,
+):
+    """``bath_alloc measured``: split ``pool`` to minimize the orbital-weighted relative fit error.
+
+    See :func:`get_state_per_inequivalent_block`.  ``previous`` (pole levels per inequivalent
+    block, e.g. of the warm-start bath) is kept while its objective is within ``keep_tol`` of the
+    best split's, so the counts do not flip between DMFT iterations on a near tie -- a changed
+    count costs the warm start its hysteresis.
+    """
+    idx = np.flatnonzero(hybridizing)
+    orbitals = [int(orbitals_per_family[i]) for i in idx]
+    floor_others = sum(orbitals)
+    states = np.zeros(len(block_hybs), dtype=int)
+    if floor_others > pool:
+        states[idx] = 1
+        return np.minimum(states, caps)
+    n_max = []
+    for i, cost in zip(idx, orbitals, strict=True):
+        affordable = (pool - floor_others + cost) // cost
+        limit = min(int(caps[i]), max(1, MEASURED_MAX_LEVELS_PER_B * bath_states_per_orbital), affordable)
+        if previous is not None and previous[i] is not None:
+            limit = max(limit, min(int(previous[i]), int(caps[i])))
+        n_max.append(max(1, limit))
+    curves = []
+    for i, n in zip(idx, n_max, strict=True):
+        sym = syms[i] if syms is not None else trivial_symmetry(block_hybs[i].shape[1])
+        curves.append(allocation_error_curve(block_hybs[i], w, weight_fun, delta, sym, n))
+    levels = _split_pool(curves, orbitals, pool)
+
+    def objective(lv):
+        return sum(cost * curve[n - 1] for cost, curve, n in zip(orbitals, curves, lv, strict=True))
+
+    kept = False
+    if previous is not None and all(previous[i] is not None for i in idx):
+        prev = np.array([int(previous[i]) for i in idx])
+        feasible = (
+            np.all(prev >= 1)
+            and np.all(prev <= np.array([len(c) for c in curves]))
+            and np.all(prev <= caps[idx])
+            and int(np.dot(prev, orbitals)) <= pool
+        )
+        if feasible and (levels is None or objective(prev) * (1 - keep_tol) <= objective(levels)):
+            levels, kept = prev, True
+    states[idx] = levels
+    if report is not None:
+        report.update(
+            {
+                "mode": "measured",
+                "pool": pool,
+                "kept previous": kept,
+                "blocks": {int(i): (int(n), curve) for i, n, curve in zip(idx, levels, curves, strict=True)},
+            }
+        )
     return states
 
 

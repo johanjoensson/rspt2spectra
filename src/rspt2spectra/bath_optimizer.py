@@ -1082,6 +1082,19 @@ def _varpro_setup(w, delta, weight_function, max_moment):
     return w + 1j * delta, weight_function(w), moment_weights(w, max_moment)
 
 
+def _zero_model_cost(hyb, weight_array, W_mn):
+    """The fit objective of `_varpro_cost_and_grad` for the empty model (no poles, no constant).
+
+    Dividing a fit's cost by it gives a relative error that blocks of different weight can be
+    compared on.
+    """
+    moments = np.einsum("mn, mij -> nij", W_mn, hyb)
+    return float(
+        np.sum(weight_array[:, None, None] * 0.5 * np.abs(hyb) ** 2) / hyb.size
+        + np.sum(0.5 * np.abs(moments) ** 2) / moments.size
+    )
+
+
 def _gap_cost_and_grad(grad_fun, z, hyb, weight_array, W_mn, sym):
     """Wrap the reduced VARPRO cost and its gradient as a function of the gap vector."""
 
@@ -1102,6 +1115,106 @@ def _local_minimizer_kwargs(gap_bounds):
         "options": {"maxiter": 500},
         "bounds": gap_bounds,
     }
+
+
+#: A pole whose residue weight ``tr(V_k^dagger V_k)`` is below this fraction of the largest one
+#: carries no hybridization: it only spends a bath state, so :func:`_finish_gap_fit` re-seats it.
+DEAD_POLE_REL_TOL = 1e-3
+
+
+def _pin_into_window(p, w_min, w_max, delta):
+    """Move only the poles of a converged gap vector that left ``[w_min, w_max]``.
+
+    The local minimizer bounds each gap, not their cumulative sum, so its top poles can end past
+    ``w_max`` (with ~zero residue there, nothing pulls them back).  Repairing that by lowering the
+    leading energy, as :func:`_repair_gaps` does for seeds, slides the *whole* pole set and
+    throws the fit away.  Here each energy is clipped into its own slot,
+    ``w_min + k*delta <= e_k <= w_max - (n-1-k)*delta``: poles inside the window keep their
+    place, the strays stack up at the edge, and the minimum separation still holds (the minimum
+    of two sequences whose steps are all at least ``delta`` steps by at least ``delta`` too).
+    Assumes the ``n`` poles fit, see `_max_bath_states`.
+    """
+    eb = _gaps_to_eb(np.asarray(p, dtype=float))
+    n = len(eb)
+    k = np.arange(n)
+    eb = np.maximum(np.minimum(eb, w_max - (n - 1 - k) * delta), w_min + k * delta)
+    return _eb_to_gaps(eb, delta)
+
+
+def _in_window_test(w_max):
+    """Basin-hopping ``accept_test`` that rejects a minimum whose top pole left the window."""
+
+    def _test(f_new, x_new, f_old, x_old):
+        return bool(np.sum(x_new) <= w_max)
+
+    return _test
+
+
+def _polish_guarded(gap_x, z, hyb, gamma, regularization, weight_array, W_mn, sym, gap_bounds):
+    """SLSQP polish of ``gap_x``, but never worse than ``gap_x``'s own energies.
+
+    Both candidates come from :func:`_gap_slsqp_polish` and are priced by its final cost: the
+    free polish of eb, V and C, and the polish with the energies held at ``gap_x``.  The free
+    one can lose when its constraint step moves the leading energy, which moves every pole.
+    """
+    args = (z, hyb, gamma, regularization, weight_array, W_mn, sym, gap_bounds)
+    free = _gap_slsqp_polish(gap_x, *args)
+    held = _gap_slsqp_polish(gap_x, *args, fixed_energies=True)
+    return free if free[3] <= held[3] else held
+
+
+def _dead_poles(v):
+    """Indices of the poles whose residue weight is below `DEAD_POLE_REL_TOL` of the largest."""
+    weight = np.einsum("kij,kij->k", np.conj(v), v).real
+    if weight.size == 0 or weight.max() <= 0:
+        return np.array([], dtype=int)
+    return np.flatnonzero(weight < DEAD_POLE_REL_TOL * weight.max())
+
+
+def _finish_gap_fit(
+    gap_x, z, hyb, gamma, regularization, weight_array, W_mn, sym, gap_bounds, delta, local_fg
+):
+    """Turn a converged gap vector into the returned fit: repair, polish, re-seat dead poles.
+
+    1. :func:`_pin_into_window` brings stray top poles back without moving the others.
+    2. :func:`_polish_guarded` polishes eb, V and C.
+    3. A pole left with no residue (`DEAD_POLE_REL_TOL`) is moved to the frequency where the fit
+       misses the most spectral weight, at least ``delta`` from every live pole, and the set is
+       refined locally (``local_fg``, the reduced cost on the gap vector) and polished again.  The
+       move is kept only if the final cost drops; one pole per round, at most one round per pole.
+       Mirrored (particle-hole) baths skip this step: their free poles are half the set.
+
+    Returns ``(v, eb, C, cost)`` over the full pole set, like :func:`_gap_slsqp_polish`.
+    """
+    lo, hi = gap_bounds[0]
+    gap_x = _pin_into_window(gap_x, lo, hi, delta)
+    best = _polish_guarded(gap_x, z, hyb, gamma, regularization, weight_array, W_mn, sym, gap_bounds)
+    if sym.particle_hole:
+        return best
+    w = z.real
+    for _ in range(len(gap_x)):
+        v, eb, C, cost = best
+        dead = _dead_poles(v)
+        if dead.size == 0:
+            break
+        live = np.delete(eb, dead)
+        diff = calc_diff(eb[None], v[None], z, hyb, C)[0]
+        missing = -np.imag(np.einsum("wii->w", diff)) * weight_array
+        free = (w >= lo) & (w <= hi)
+        if live.size:
+            free &= np.min(np.abs(w[:, None] - live[None, :]), axis=1) >= delta
+        if not np.any(free & (missing > 0)):
+            break
+        target = w[np.flatnonzero(free)[np.argmax(missing[free])]]
+        trial_eb = np.sort(np.append(np.delete(eb, dead[0]), target))
+        x0 = _pin_into_window(_eb_to_gaps(trial_eb, delta), lo, hi, delta)
+        res = minimize(local_fg, x0, **_local_minimizer_kwargs(gap_bounds))
+        x1 = _pin_into_window(res.x, lo, hi, delta)
+        trial = _polish_guarded(x1, z, hyb, gamma, regularization, weight_array, W_mn, sym, gap_bounds)
+        if trial[3] >= cost:
+            break
+        best = trial
+    return best
 
 
 def get_v_and_eb_varpro_local(
@@ -1139,22 +1252,9 @@ def get_v_and_eb_varpro_local(
     gap_bounds = _gap_bounds(lo, hi, n_eb, delta)
     x0 = _repair_gaps(_eb_to_gaps(eb0, delta), lo, hi, delta)
 
-    res = minimize(
-        _gap_cost_and_grad(grad_fun, z, hyb, weight_array, W_mn, sym),
-        x0,
-        **_local_minimizer_kwargs(gap_bounds),
-    )
-    return _gap_slsqp_polish(
-        res.x,
-        z,
-        hyb,
-        gamma,
-        regularization,
-        weight_array,
-        W_mn,
-        sym,
-        gap_bounds,
-    )
+    _fg = _gap_cost_and_grad(grad_fun, z, hyb, weight_array, W_mn, sym)
+    res = minimize(_fg, x0, **_local_minimizer_kwargs(gap_bounds))
+    return _finish_gap_fit(res.x, z, hyb, gamma, regularization, weight_array, W_mn, sym, gap_bounds, delta, _fg)
 
 
 def get_v_and_eb_varpro_held(
@@ -1289,35 +1389,26 @@ def get_v_and_eb_varpro_basin_hopping(
     _fg = _gap_cost_and_grad(grad_fun, z, hyb, weight_array, W_mn, sym)
 
     # L-BFGS-B (box bounds only) explores: it gives markedly better minima here
-    # than a constrained SLSQP, and has no incentive to push a pole out of the
-    # window since out-of-window poles get ~zero residue (no gradient pull). Box
-    # bounds do not strictly cap the largest energy (a cumulative sum can
-    # overshoot w_max), so the final SLSQP polish -- which carries the explicit
-    # sum(gaps) <= w_max constraint -- projects any stray pole back into the
-    # window and re-optimizes, guaranteeing the returned energies are in-window.
+    # than a constrained SLSQP.  Box bounds do not cap the largest energy, though
+    # (a cumulative sum can overshoot w_max), and an out-of-window pole has ~zero
+    # residue, so nothing pulls it back: such a minimum is a fit with fewer poles.
+    # The accept test keeps the walk out of those; the initial quench is stored
+    # unconditionally, so `_finish_gap_fit` still repairs a stray pole by moving
+    # only that pole (never the whole set), polishes eb, V and C, and re-seats
+    # poles left without residue.
     res = basinhopping(
         _fg,
         x0,
         niter=150,
         T=T,
         minimizer_kwargs=_local_minimizer_kwargs(gap_bounds),
+        accept_test=_in_window_test(hi),
         disp=False,
         rng=rng,
     )
 
-    # No merge: the gap constraint already guarantees separation >= delta.  A
-    # final SLSQP polish refines eb (still gap-parametrized), V and C jointly.
-    return _gap_slsqp_polish(
-        res.x,
-        z,
-        hyb,
-        gamma,
-        regularization,
-        weight_array,
-        W_mn,
-        sym,
-        gap_bounds,
-    )
+    # No merge: the gap constraint already guarantees separation >= delta.
+    return _finish_gap_fit(res.x, z, hyb, gamma, regularization, weight_array, W_mn, sym, gap_bounds, delta, _fg)
 
 
 def get_v_and_eb_differential_evolution(
@@ -1376,19 +1467,9 @@ def get_v_and_eb_differential_evolution(
         polish=False,
     )
 
-    # No merge: the gap constraint already guarantees separation >= delta.  A
-    # final SLSQP polish refines eb (still gap-parametrized), V and C jointly.
-    return _gap_slsqp_polish(
-        res.x,
-        z,
-        hyb,
-        gamma,
-        regularization,
-        weight_array,
-        W_mn,
-        sym,
-        gap_bounds,
-    )
+    # No merge: the gap constraint already guarantees separation >= delta.
+    _fg = _gap_cost_and_grad(_varpro_cost_and_full_grad, z, hyb, weight_array, W_mn, sym)
+    return _finish_gap_fit(res.x, z, hyb, gamma, regularization, weight_array, W_mn, sym, gap_bounds, delta, _fg)
 
 
 def calc_diff(eb, v, z, hyb, C=None):
