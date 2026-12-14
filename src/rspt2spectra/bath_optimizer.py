@@ -13,6 +13,7 @@ Jacobian of `vectorized_cost_function`.
 from dataclasses import replace
 
 import numpy as np
+import scipy.linalg
 from scipy.optimize import (
     Bounds,
     LinearConstraint,
@@ -786,33 +787,95 @@ def _fit_rows(weight_array, W_mn, n_imp):
     return np.sqrt(weight_array / (n_w * n_imp**2)), W_mn / np.sqrt(n_imp**2 * n_moment)
 
 
-def _apply_rows(rows, X):
-    """Apply the row operator :func:`_fit_rows` to ``X`` of shape ``(M, ...)``."""
-    sqrt_weights, moment_rows = rows
-    return np.concatenate([sqrt_weights[:, None] * X, moment_rows.T @ X], axis=0)
+def _sector_bases(sym):
+    """Return the symmetry-adapted residue bases of the sectors of :func:`_sym_sectors`, in its order."""
+    return [sym.even_basis, sym.odd_basis] if sym.particle_hole else [sym.basis]
 
 
-def _sector_coefficients(basis, Phi, hyb, rows=None):
-    """Solve one sector's real least-squares problem.
+#: Above this condition number of a sector's weighted normal matrix, the inner solve falls back to a
+#: least-squares solve of the stacked rows (cond(N) = cond(rows)^2).  Measured at about 80 on NiO
+#: fits, where poles are at least the broadening apart.
+NORMAL_COND_MAX = 1e10
 
-    ``Tr(S_p S_q) = delta_pq`` is real, so the normal equations decouple across
-    ``p`` and every coefficient column solves the same real system.  Solving the
-    stacked real problem ``[Re Phi; Im Phi] a = [Re c; Im c]`` is equivalent and
-    better conditioned than forming ``Re(Phi^H Phi)`` explicitly.
 
-    ``rows`` is the row operator of :func:`_fit_rows`; with it the problem is weighted by the
-    fit weights and includes the moment rows, i.e. it minimizes the fit objective.  ``None``
-    is the plain unweighted solve.
+class _FitData:
+    """What the inner solve needs of one fit and does not change with the bath energies.
+
+    Per sector of :func:`_sym_sectors`: the projections ``c[m, p] = Tr(S_p hyb_m)`` of the
+    hybridization on the sector's residue basis, and with the row operator ``rows`` of
+    :func:`_fit_rows` also their weighted rows ``cw = sqrt(w) c`` and moment rows ``cm``.  Built
+    once per fit by :func:`_gap_cost_and_grad` instead of once per evaluation.
     """
-    if basis.shape[0] == 0 or Phi.shape[1] == 0:
-        return np.zeros((Phi.shape[1], basis.shape[0]))
-    c = np.einsum("pij, mji -> mp", basis, hyb)
-    if rows is not None:
-        Phi, c = _apply_rows(rows, Phi), _apply_rows(rows, c)
-    Phi_r = np.vstack([Phi.real, Phi.imag])
-    c_r = np.vstack([c.real, c.imag])
-    a, *_ = np.linalg.lstsq(Phi_r, c_r, rcond=None)
-    return a
+
+    def __init__(self, hyb, sym, rows=None):
+        self.rows = rows
+        self.sectors = []
+        for basis in _sector_bases(sym):
+            c = np.einsum("pij, mji -> mp", basis, hyb)
+            if rows is None:
+                self.sectors.append((c, None, None))
+            else:
+                sqrt_weights, moment_rows = rows
+                self.sectors.append((c, sqrt_weights[:, None] * c, moment_rows.T @ c))
+
+
+def _weighted(rows, X):
+    """``X`` (shape ``(M, k)``) under the row operator: ``(frequency rows, moment rows)``."""
+    if rows is None:
+        return X, None
+    sqrt_weights, moment_rows = rows
+    return sqrt_weights[:, None] * X, moment_rows.T @ X
+
+
+def _gram(rows_a, rows_b):
+    """``Re(A^H B)`` of two weighted row pairs from :func:`_weighted` (moment rows optional)."""
+    (fa, ma), (fb, mb) = rows_a, rows_b
+    g = (np.conj(fa.T) @ fb).real
+    if ma is not None:
+        g += (np.conj(ma.T) @ mb).real
+    return g
+
+
+def _sector_solve(Phi, projection, rows, inverse=False):
+    """Solve one sector's real least-squares problem: ``(a, solve)``.
+
+    ``Tr(S_p S_q) = delta_pq`` is real, so the normal equations decouple across ``p`` and every
+    coefficient column solves the same real system ``N a = b`` with ``N = Re((D Phi)^H D Phi)`` and
+    ``b = Re((D Phi)^H D c)``, ``D`` the row operator (:func:`_fit_rows`; the identity without
+    ``rows``).  ``N`` is small (poles + 1), so one Cholesky factorization solves it and, with
+    ``inverse``, also gives ``N^-1`` for the gradient.  A badly conditioned ``N``
+    (:data:`NORMAL_COND_MAX`) is solved as the stacked least-squares problem instead.
+
+    ``solve`` is ``None`` unless ``inverse``; then it is ``(N_inv, D Phi, D r)`` with ``r = c - Phi a``,
+    each weighted pair as from :func:`_weighted`.
+    """
+    c, cw, cm = projection
+    D_Phi = _weighted(rows, Phi)
+    D_c = (c, None) if rows is None else (cw, cm)
+    N = _gram(D_Phi, D_Phi)
+    b = _gram(D_Phi, D_c)
+    a = N_inv = None
+    if np.linalg.cond(N) <= NORMAL_COND_MAX:
+        try:
+            factor = scipy.linalg.cho_factor(N, check_finite=False)
+        except np.linalg.LinAlgError:
+            pass
+        else:
+            a = scipy.linalg.cho_solve(factor, b, check_finite=False)
+            if inverse:
+                N_inv = scipy.linalg.cho_solve(factor, np.eye(len(N)), check_finite=False)
+    if a is None:
+        f_rows, m_rows = D_Phi
+        f_c, m_c = D_c
+        if m_rows is not None:
+            f_rows, f_c = np.concatenate([f_rows, m_rows]), np.concatenate([f_c, m_c])
+        a = np.linalg.lstsq(np.vstack([f_rows.real, f_rows.imag]), np.vstack([f_c.real, f_c.imag]), rcond=None)[0]
+        if inverse:
+            N_inv = np.linalg.pinv(N)
+    if not inverse:
+        return a, None
+    D_r = tuple(None if x is None else x - y @ a for x, y in zip(D_c, D_Phi, strict=True))
+    return a, (N_inv, D_Phi, D_r)
 
 
 def _assemble_from_coefficients(coefs, sectors, sym, n_free, n_imp):
@@ -853,7 +916,7 @@ def _assemble_from_coefficients(coefs, sectors, sym, n_free, n_imp):
     return np.concatenate(blocks, axis=-3), C
 
 
-def _varpro_inner_solve(eb_free, z, hyb, sym, rows=None):
+def _varpro_inner_solve(eb_free, z, hyb, sym, rows=None, data=None):
     """Find optimal PSD residues and constant shift for fixed bath energies.
 
     Solves ``hyb ~= C + sum_k A_k / (z - eb[k])`` with the residues restricted to
@@ -883,6 +946,8 @@ def _varpro_inner_solve(eb_free, z, hyb, sym, rows=None):
     rows : tuple, optional
         Row operator of :func:`_fit_rows`.  Given, the least-squares problem is weighted like
         the fit objective; omitted, it is unweighted.
+    data : _FitData, optional
+        The fit's constant part (built from ``hyb``, ``sym`` and ``rows`` when omitted).
 
     Returns
     -------
@@ -899,8 +964,15 @@ def _varpro_inner_solve(eb_free, z, hyb, sym, rows=None):
     n_free = len(eb_free)
     n_imp = hyb.shape[1]
 
+    if data is None:
+        data = _FitData(hyb, sym, rows)
     sectors = _sym_sectors(eb_free, z, sym)
-    coefs = [_sector_coefficients(basis, Phi, hyb, rows) for basis, Phi, _, _ in sectors]
+    coefs = [
+        np.zeros((Phi.shape[1], basis.shape[0]))
+        if basis.shape[0] == 0 or Phi.shape[1] == 0
+        else _sector_solve(Phi, projection, data.rows)[0]
+        for (basis, Phi, _, _), projection in zip(sectors, data.sectors, strict=True)
+    ]
     A, C = _assemble_from_coefficients(coefs, sectors, sym, n_free, n_imp)
 
     lam, U = np.linalg.eigh(A)
@@ -913,7 +985,7 @@ def _varpro_inner_solve(eb_free, z, hyb, sym, rows=None):
     return A_psd, V, G, C
 
 
-def _varpro_cost_and_grad(eb_free, z, hyb, weight_array, W_mn, sym):
+def _varpro_cost_and_grad(eb_free, z, hyb, weight_array, W_mn, sym, data=None):
     """
     VARPRO cost and its gradient w.r.t. bath energies.
 
@@ -926,30 +998,35 @@ def _varpro_cost_and_grad(eb_free, z, hyb, weight_array, W_mn, sym):
     symmetry it has the length of the positive half of the bath.
 
     Returns (cost, grad_eb, V, C).
-    """
-    A_psd, V, G, C = _varpro_inner_solve(eb_free, z, hyb, sym, _fit_rows(weight_array, W_mn, hyb.shape[1]))
 
-    max_moment = W_mn.shape[1]
-    hyb_model = np.einsum("mk, kij -> mij", G, A_psd) + C[None]  # (M, n_imp, n_imp)
-    diff = hyb - hyb_model
+    ``data`` is the fit's :class:`_FitData` (with the rows of :func:`_fit_rows`); built here when
+    omitted.
+    """
+    if data is None:
+        data = _FitData(hyb, sym, _fit_rows(weight_array, W_mn, hyb.shape[1]))
+    A_psd, V, G, C = _varpro_inner_solve(eb_free, z, hyb, sym, data.rows, data)
+
+    M = hyb.shape[0]
+    A_flat = A_psd.reshape(len(A_psd), -1)  # (n_bath, n_imp^2)
+    diff = hyb.reshape(M, -1) - (G @ A_flat + C.reshape(1, -1))  # (M, n_imp^2)
 
     w2 = weight_array  # the fit weights multiply |r|^2, as in vectorized_cost_function
     N = diff.size
-    c = np.sum(w2[:, None, None] * 0.5 * np.abs(diff) ** 2) / N
+    c = np.sum(w2 * np.sum(0.5 * np.abs(diff) ** 2, axis=1)) / N
 
-    moment_diff = np.einsum("mn, mij -> nij", W_mn, diff)  # (max_moment, n_imp, n_imp)
-    P = moment_diff[0].size * max_moment
+    moment_diff = W_mn.T @ diff  # (max_moment, n_imp^2)
+    P = moment_diff.size
     c += np.sum(0.5 * np.abs(moment_diff) ** 2) / P
 
     # Partial VARPRO gradient w.r.t. eb: C is treated as fixed, so only the
     # A_psd / (z - eb)^2 term contributes (C has no eb dependence at fixed A).
     dGdeb = G**2  # (M, n_bath)
-    conj_diff_A = np.einsum("mij, kij -> mk", np.conj(diff), A_psd)  # (M, n_bath)
-    grad = -np.real(np.einsum("m, mk, mk -> k", w2, dGdeb, conj_diff_A)) / N
+    conj_diff_A = np.conj(diff) @ A_flat.T  # (M, n_bath)
+    grad = -np.real(np.sum(w2[:, None] * dGdeb * conj_diff_A, axis=0)) / N
 
-    WdG = np.einsum("mn, mk -> kn", W_mn, dGdeb)  # (n_bath, max_moment)
-    conj_mdf_A = np.einsum("nij, kij -> kn", np.conj(moment_diff), A_psd)  # (n_bath, max_moment)
-    grad -= np.real(np.einsum("kn, kn -> k", WdG, conj_mdf_A)) / P
+    WdG = W_mn.T @ dGdeb  # (max_moment, n_bath)
+    conj_mdf_A = np.conj(moment_diff) @ A_flat.T  # (max_moment, n_bath)
+    grad -= np.real(np.sum(WdG * conj_mdf_A, axis=0)) / P
 
     return c, _fold_grad(grad, sym, len(eb_free)), V, C
 
@@ -981,7 +1058,7 @@ def _psd_frechet_factors(A_h):
     return U, lam_c, A_psd, Psi
 
 
-def _varpro_cost_and_full_grad(eb_free, z, hyb, weight_array, W_mn, sym):
+def _varpro_cost_and_full_grad(eb_free, z, hyb, weight_array, W_mn, sym, data=None):
     """VARPRO cost and the *exact* total-derivative gradient w.r.t. bath energies.
 
     Unlike `_varpro_cost_and_grad` (which uses the Kaufman simplification -- it
@@ -994,29 +1071,32 @@ def _varpro_cost_and_full_grad(eb_free, z, hyb, weight_array, W_mn, sym):
 
     Returns (cost, grad_eb, V, C) with the same conventions as
     `_varpro_cost_and_grad`, i.e. the gradient is folded onto the free parameters.
+
+    ``data`` is the fit's :class:`_FitData` (with the rows of :func:`_fit_rows`); built here when
+    omitted.
     """
     eb_free = np.asarray(eb_free, dtype=float)
     n_free = len(eb_free)
     n_imp = hyb.shape[1]
-    max_moment = W_mn.shape[1]
+    M = hyb.shape[0]
+    if data is None:
+        data = _FitData(hyb, sym, _fit_rows(weight_array, W_mn, n_imp))
+    rows = data.rows
 
     # --- forward pass, keeping what the derivative needs per sector ---
-    rows = _fit_rows(weight_array, W_mn, n_imp)
+    # The inner solve is weighted, so the normal equations and the residual live in the
+    # row-weighted space: N = Re((D Phi)^H D Phi), r = D (c - Phi a).
     sectors = _sym_sectors(eb_free, z, sym)
     coefs = []
     solves = []
-    for basis, Phi, _, _ in sectors:
-        a = _sector_coefficients(basis, Phi, hyb, rows)
-        coefs.append(a)
+    for (basis, Phi, _, _), projection in zip(sectors, data.sectors, strict=True):
         if basis.shape[0] == 0 or Phi.shape[1] == 0:
+            coefs.append(np.zeros((Phi.shape[1], basis.shape[0])))
             solves.append(None)
             continue
-        c_p = np.einsum("pij, mji -> mp", basis, hyb)
-        # The inner solve is weighted, so the normal equations and the residual live in the
-        # row-weighted space: N = Re((D Phi)^H D Phi), r = D (c - Phi a).
-        D_Phi = _apply_rows(rows, Phi)
-        N_inv = np.linalg.pinv((np.conj(D_Phi.T) @ D_Phi).real)
-        solves.append((N_inv, D_Phi, _apply_rows(rows, c_p - Phi @ a)))
+        a, solve = _sector_solve(Phi, projection, rows, inverse=True)
+        coefs.append(a)
+        solves.append(solve)
 
     A_h, C_h = _assemble_from_coefficients(coefs, sectors, sym, n_free, n_imp)
     U, lam_c, A_psd, Psi = _psd_frechet_factors(A_h)
@@ -1025,27 +1105,25 @@ def _varpro_cost_and_full_grad(eb_free, z, hyb, weight_array, W_mn, sym):
     G = 1.0 / (z[:, None] - eb_full[None, :])
 
     # --- cost (identical to _varpro_cost_and_grad) ---
-    hyb_model = np.einsum("mk, kij -> mij", G, A_psd) + C_h[None]
-    diff = hyb - hyb_model
+    A_flat = A_psd.reshape(len(A_psd), -1)  # (n_full, n_imp^2)
+    diff = hyb.reshape(M, -1) - (G @ A_flat + C_h.reshape(1, -1))  # (M, n_imp^2)
     w2 = weight_array  # the fit weights multiply |r|^2, as in vectorized_cost_function
     N = diff.size
-    cost = np.sum(w2[:, None, None] * 0.5 * np.abs(diff) ** 2) / N
-    moment_diff = np.einsum("mn, mij -> nij", W_mn, diff)
-    P = moment_diff[0].size * max_moment
+    cost = np.sum(w2 * np.sum(0.5 * np.abs(diff) ** 2, axis=1)) / N
+    moment_diff = W_mn.T @ diff  # (max_moment, n_imp^2)
+    P = moment_diff.size
     cost += np.sum(0.5 * np.abs(moment_diff) ** 2) / P
 
     # Cost gradient w.r.t. the model: dc = Re sum_m <Gbar_m, d(hyb_model)_m>.
-    Gbar = -(1.0 / N) * w2[:, None, None] * np.conj(diff) - (1.0 / P) * np.einsum(
-        "mn, nij -> mij", W_mn, np.conj(moment_diff)
-    )  # (M, n_imp, n_imp)
+    Gbar = -(1.0 / N) * w2[:, None] * np.conj(diff) - (1.0 / P) * (W_mn @ np.conj(moment_diff))  # (M, n_imp^2)
 
     # Explicit (Kaufman) part: only the pole positions vary, at fixed residues.
-    GpGbar = np.einsum("mk, mij -> kij", G**2, Gbar)  # (n_full, n_imp, n_imp)
-    grad_expl = _fold_grad(np.real(np.einsum("kij, kij -> k", GpGbar, A_psd)), sym, n_free)
+    GpGbar = (G**2).T @ Gbar  # (n_full, n_imp^2)
+    grad_expl = _fold_grad(np.real(np.sum(GpGbar * A_flat, axis=1)), sym, n_free)
 
     # Implicit part: pull the cost gradient back through a(eb) and C(eb).
-    QA = np.einsum("mk, mij -> kij", G, Gbar)  # (n_full, n_imp, n_imp)
-    QC = np.sum(Gbar, axis=0)  # (n_imp, n_imp)
+    QA = (G.T @ Gbar).reshape(-1, n_imp, n_imp)  # (n_full, n_imp, n_imp)
+    QC = np.sum(Gbar, axis=0).reshape(n_imp, n_imp)  # (n_imp, n_imp)
 
     # Only column k of Phi depends on eb_free[k], so with r = c - Phi a the
     # coefficient derivative is
@@ -1055,10 +1133,10 @@ def _varpro_cost_and_full_grad(eb_free, z, hyb, weight_array, W_mn, sym):
         if solve is None:
             das.append(np.zeros((n_free,) + a.shape))
             continue
-        N_inv, D_Phi, r = solve
-        D_dphi = _apply_rows(rows, dphi)
-        U_mat = (np.conj(D_dphi.T) @ D_Phi).real  # (n_free, K)
-        W1 = (np.conj(D_dphi.T) @ r).real  # (n_free, p)
+        N_inv, D_Phi, D_r = solve
+        D_dphi = _weighted(rows, dphi)
+        U_mat = _gram(D_dphi, D_Phi)  # (n_free, K)
+        W1 = _gram(D_dphi, D_r)  # (n_free, p)
         da = np.einsum("jk, kp -> kjp", N_inv[:, :n_free], W1)
         da -= np.einsum("kj, kp -> kjp", U_mat @ N_inv, a[:n_free])
         das.append(da)
@@ -1105,10 +1183,12 @@ def _gap_cost_and_grad(grad_fun, z, hyb, weight_array, W_mn, sym):
     """
     scale = _zero_model_cost(hyb, weight_array, W_mn)
     inv = 1.0 / scale if scale > 0 else 1.0
+    # The projected, weighted hybridization does not change with the energies: once per fit.
+    data = _FitData(hyb, sym, _fit_rows(weight_array, W_mn, hyb.shape[1]))
 
     def _fg(p):
         eb = _gaps_to_eb(p)
-        c, g, _, _ = grad_fun(eb, z, hyb, weight_array, W_mn, sym)
+        c, g, _, _ = grad_fun(eb, z, hyb, weight_array, W_mn, sym, data=data)
         return float(c) * inv, _gaps_grad(g) * inv
 
     return _fg

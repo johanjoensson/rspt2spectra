@@ -5,6 +5,7 @@ import numpy as np
 import pytest
 from scipy.optimize import check_grad
 
+from rspt2spectra import bath_optimizer as bo
 from rspt2spectra.bath_optimizer import (
     _eb_to_gaps,
     _gap_bounds,
@@ -805,3 +806,31 @@ def test_freeze_bath_energies_solves_only_hoppings():
     _, _, _, cost_bad = _frozen_fit(true_eb + np.array([1.0, -0.9, 0.8, -1.1]))
     assert cost_true < 1e-6
     assert cost_true < cost < cost_bad
+
+
+@pytest.mark.parametrize("weighted", [True, False])
+def test_the_normal_equation_solve_matches_its_least_squares_fallback(weighted, monkeypatch):
+    # The inner solve factors the small weighted normal matrix (Cholesky); past NORMAL_COND_MAX it
+    # solves the stacked rows by least squares instead.  Both must give the same coefficients, the
+    # same inverse and the same cost gradient.
+    rng = np.random.default_rng(4)
+    wgrid = np.linspace(-3, 3, 401)
+    d = 0.05
+    z = wgrid + 1j * d
+    V = rng.normal(size=(3, 2, 2)) + 1j * rng.normal(size=(3, 2, 2))
+    hyb = get_hyb_2(z, np.array([[-1.5, 0.2, 1.1]]), V[None])[0]
+    sym = trivial_symmetry(2)
+    wa, W_mn = np.exp(-np.abs(wgrid)), moment_weights(wgrid, 3)
+    rows = bo._fit_rows(wa, W_mn, 2) if weighted else None
+    data = bo._FitData(hyb, sym, rows)
+    eb = np.array([-1.4, -0.3, 0.9, 1.6])
+    (_, Phi, _, _) = bo._sym_sectors(eb, z, sym)[0]
+    a_chol, (n_chol, _, _) = bo._sector_solve(Phi, data.sectors[0], rows, inverse=True)
+    cost_chol = bo._varpro_cost_and_full_grad(eb, z, hyb, wa, W_mn, sym)
+    monkeypatch.setattr(bo, "NORMAL_COND_MAX", 0.0)
+    a_lsq, (n_lsq, _, _) = bo._sector_solve(Phi, data.sectors[0], rows, inverse=True)
+    cost_lsq = bo._varpro_cost_and_full_grad(eb, z, hyb, wa, W_mn, sym)
+    np.testing.assert_allclose(a_chol, a_lsq, rtol=1e-9, atol=1e-12)
+    np.testing.assert_allclose(n_chol, n_lsq, rtol=1e-8, atol=1e-12)
+    assert cost_chol[0] == pytest.approx(cost_lsq[0], rel=1e-10)
+    np.testing.assert_allclose(cost_chol[1], cost_lsq[1], rtol=1e-8, atol=1e-14)
