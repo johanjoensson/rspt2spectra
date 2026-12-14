@@ -268,3 +268,67 @@ def test_the_allocation_curve_survives_counts_the_window_cannot_hold():
     curve = hyb_fit.allocation_error_curve(hyb, w, np.ones_like, 0.02, SYM, 12)
     assert curve.shape == (12,) and np.all(np.isfinite(curve))
     assert np.all(np.diff(curve) <= 0)
+
+
+# --- a hold on a new DFT potential is still checked against a full global search ---------------------
+
+
+def _unocc_peak():
+    """A weak peak below E_F and a strong one above it, for a single bath state: the held state below
+    E_F is a local minimum, the global one sits above E_F."""
+    return get_hyb(Z, np.array([-1.0, 2.0]), np.array([[0.4], [1.0]]))
+
+
+def _one_state(hyb, bath_guess, **kwargs):
+    info = {}
+    eb, _, _ = fit_block(
+        hyb,
+        W,
+        DELTA,
+        1,
+        gamma=0.0,
+        sym=SYM,
+        comm=None,
+        verbose=False,
+        weight_fun=np.ones_like,
+        bath_guess=bath_guess,
+        warm_start_info=info,
+        **kwargs,
+    )
+    return eb, info
+
+
+def test_a_held_fit_misses_a_basin_above_the_fermi_level_unless_checked():
+    eb, info = _one_state(_unocc_peak(), np.array([-1.0]), move_gate=False)
+    assert info["status"] == "held" and np.all(eb < 0) and "cost global" not in info
+
+
+def test_the_global_check_finds_the_basin_above_the_fermi_level():
+    eb, info = _one_state(_unocc_peak(), np.array([-1.0]), move_gate=False, global_check=True)
+    assert info["status"] == "replaced" and np.any(eb > 0)
+    assert info["cost global"] < 0.95 * info["cost refined"]
+
+
+def test_the_global_check_keeps_a_hold_that_is_already_the_best_basin():
+    hyb = get_hyb(Z, np.array([-1.0]), np.array([[0.7]]))
+    eb, info = _one_state(hyb, np.array([-1.0]), move_gate=False, global_check=True)
+    assert info["status"] == "held" and np.isfinite(info["cost global"])
+    np.testing.assert_allclose(eb, [-1.0], atol=1e-12)
+
+
+def test_the_global_check_never_lets_the_refined_basin_through():
+    # A global fit that only reaches the refined fit (or less than the margin below it) keeps held.
+    held = (np.full((2, 1, 1), 0.5), np.array([-0.5, 0.5]), np.zeros((1, 1)), 1.0)
+    refined = (np.full((2, 1, 1), 0.5), np.array([-0.45, 0.5]), np.zeros((1, 1)), 0.5)
+    near = (np.full((2, 1, 1), 0.5), np.array([-0.44, 0.5]), np.zeros((1, 1)), 0.49)
+    far = (np.full((2, 1, 1), 0.5), np.array([1.5, 2.5]), np.zeros((1, 1)), 0.2)
+    assert hyb_fit._held_choice(held, refined, near, 0.05)[0] == "held"
+    status, choice = hyb_fit._held_choice(held, refined, far, 0.05)
+    assert status == "replaced" and choice[3] == 0.2
+
+
+def test_a_margin_of_one_holds_without_a_global_check(monkeypatch):
+    _refuse_global(monkeypatch)
+    eb, info = _one_state(_unocc_peak(), np.array([-1.0]), global_check=True, warm_accept_tol=1.0)
+    assert info["status"] == "held" and "cost global" not in info
+    np.testing.assert_allclose(eb, [-1.0], atol=1e-12)

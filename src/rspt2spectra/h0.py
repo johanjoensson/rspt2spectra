@@ -550,6 +550,7 @@ def fit_bath(
     previous_energies=None,
     previous_models=None,
     move_gates=None,
+    global_checks=None,
     verbose=True,
     comm=None,
 ):
@@ -581,6 +582,9 @@ def fit_bath(
         enough by itself.
     move_gates : list of bool, optional
         Per block, whether the energies may move at all this fit.
+    global_checks : list of bool, optional
+        Per block, whether a held fit is still checked against a full global search (set on a new
+        DFT potential; see :func:`rspt2spectra.hyb_fit.fit_block`).
     verbose : bool
         Print the fitted levels.
     comm : mpi4py communicator, optional
@@ -618,6 +622,7 @@ def fit_bath(
             alloc_tol=options.alloc_tol,
             previous_models=previous_models,
             move_gates=move_gates,
+            global_checks=global_checks,
         )
     for i in range(len(ebs_star)):
         if len(ebs_star[i]) == 0:

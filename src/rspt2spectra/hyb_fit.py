@@ -188,6 +188,7 @@ def fit_hyb(
     alloc_tol=DEFAULT_ALLOC_TOL,
     previous_models=None,
     move_gates=None,
+    global_checks=None,
 ):
     """Fit bath energies and hoppings to the hybridization function.
 
@@ -255,6 +256,9 @@ def fit_hyb(
         hybridization moved enough by itself (see :func:`fit_block`).
     move_gates : list of bool, optional
         Per inequivalent block, whether the energies may move at all this fit (default: yes).
+    global_checks : list of bool, optional
+        Per inequivalent block, whether a held fit is still checked against a full global search
+        (default: no).  The caller sets it on a new DFT potential; see :func:`fit_block`.
 
     Returns
     -------
@@ -420,6 +424,7 @@ def fit_hyb(
             warm_start_info=block_info,
             previous_model=None if previous_models is None else previous_models[inequivalent_block_i],
             move_gate=True if move_gates is None else move_gates[inequivalent_block_i],
+            global_check=False if global_checks is None else global_checks[inequivalent_block_i],
         )
         # Remove states with negligible hopping.  On a mirrored bath the two
         # members of a pair are dropped together, so pruning cannot leave behind
@@ -944,6 +949,7 @@ def fit_block(
     warm_start_info=None,
     previous_model=None,
     move_gate=True,
+    global_check=False,
 ):
     """Fit one hybridization block with VARPRO basin-hopping.
 
@@ -981,7 +987,13 @@ def fit_block(
     ``warm_start_info``, fit-weighted norms relative to the hybridization's), and only if ``move_gate``
     is open.  The caller closes the gate for the few fits after a move, whose motion is the move's own
     echo through the loop (see ``MOVE_SETTLE_FITS``).  Otherwise the energies are held and the global
-    search is skipped.  Without ``previous_model`` only the margin decides.
+    search is skipped -- unless ``global_check`` is on (the caller sets it on a new DFT potential).  Then
+    the global search runs anyway, with ``COLD_BASIN_HOPS`` and *without* the warm seed in its population
+    (the walk starts at the cheapest seed, so a seeded walk only finds the refined basin), and replaces
+    held only if it beats the *refined* fit by the margin: a different, better basin, not the local
+    relaxation the move test just refused.  A hold never searches the whole window otherwise, so a basin
+    opened by a new potential or a wider fit window (``fit_unocc``: poles above E_F) would never be found.
+    Without ``previous_model`` only the margin decides.
 
     ``optimize_bath_energies=False`` freezes the energies at the guess unconditionally, whatever its
     state count.  A guess whose state count does not match this fit's skips all of the warm start
@@ -1103,6 +1115,10 @@ def fit_block(
         # Fold the seeds onto the positive half and keep them inside the
         # symmetric sub-window the mirrored poles have to fit in.
         eb_guess = np.clip(np.abs(eb_guess), lo, hi)
+    # The population without the warm seed: a global check must not start from the held energies.  The
+    # walk starts at the population's cheapest member, which a warm seed always is, and then only finds
+    # the basin a local refinement would (NiO t2g, Dec 2026: 6.9e-6 against a cold 3.9e-6).
+    eb_unseeded = np.sort(eb_guess, axis=1)
     warm_seed = None
     if bath_guess is not None:
         n = min(bath_guess.shape[0], n_free)
@@ -1117,6 +1133,27 @@ def fit_block(
     eb_guess = np.sort(eb_guess, axis=1)
 
     eb_bounds = [(w[0], w[-1])] * n_free
+
+    def _global_search(niter, population):
+        fit = get_v_and_eb_varpro_basin_hopping(
+            w,
+            delta,
+            hyb,
+            population,
+            eb_bounds,
+            gamma=gamma,
+            regularization=regularization,
+            weight_function=weight_fun,
+            sym=sym,
+            rng=rng,
+            niter=niter,
+        )
+        if comm is not None:
+            v_, eb_, C_, cost_ = fit
+            eb_, v_, C_, cost_ = comm.allreduce((eb_, v_, C_, cost_), op=_get_v_opt_op())
+            fit = (v_, eb_, C_, cost_)
+        return fit
+
     candidates = None
     if warm_seed is not None:
         # Computed on the root and broadcast: the local steps draw no random numbers, but
@@ -1136,34 +1173,37 @@ def fit_block(
         else:
             moves, measures = _may_move(w, delta, hyb, weight_fun, held, refined, previous_model, move_gate)
         if not moves:
+            checked = global_check and refined is not None
+            status, global_fit = "held", None
             v, bath_energies, C, min_cost = held
+            if checked:
+                global_fit = _global_search(COLD_BASIN_HOPS, eb_unseeded)
+                status, (v, bath_energies, C, min_cost) = _held_choice(held, refined, global_fit, warm_accept_tol)
             if warm_start_info is not None:
-                warm_start_info.update({"status": "held", "cost held": abs(min_cost), **measures})
+                warm_start_info.update({"status": status, "cost held": abs(held[3]), **measures})
                 if refined is not None:
                     warm_start_info["cost refined"] = abs(refined[3])
+                if checked:
+                    warm_start_info["cost global"] = abs(global_fit[3])
             if verbose:
                 why = f"margin {warm_accept_tol:g}" if refined is None else _fmt_measures(measures)
-                print(f"Warm start:    held  (cost {abs(min_cost):.3e}; {why}: energies kept)")
+                if checked:
+                    why += f"; global {abs(global_fit[3]):.3e} vs refined {abs(refined[3]):.3e}"
+                kept = "energies kept" if status == "held" else "global basin taken"
+                print(f"Warm start:    {status}  (cost held {abs(held[3]):.3e}; {why}: {kept})")
+                if status != "held":
+                    print(f"Final cost:    {abs(min_cost):.3e}")
                 print(f"Bath energies: {_fmt_floats(bath_energies)}")
             return bath_energies, v, C
         if warm_start_info is not None:
             warm_start_info.update(measures)
 
-    v, bath_energies, C, min_cost = get_v_and_eb_varpro_basin_hopping(
-        w,
-        delta,
-        hyb,
-        eb_guess,
-        eb_bounds,
-        gamma=gamma,
-        regularization=regularization,
-        weight_function=weight_fun,
-        sym=sym,
-        rng=rng,
-        niter=COLD_BASIN_HOPS if warm_seed is None else WARM_BASIN_HOPS,
-    )
-    if comm is not None:
-        bath_energies, v, C, min_cost = comm.allreduce((bath_energies, v, C, min_cost), op=_get_v_opt_op())
+    if global_check:
+        v, bath_energies, C, min_cost = _global_search(COLD_BASIN_HOPS, eb_unseeded)
+    else:
+        v, bath_energies, C, min_cost = _global_search(
+            COLD_BASIN_HOPS if warm_seed is None else WARM_BASIN_HOPS, eb_guess
+        )
 
     status = "cold" if bath_guess is None else "state count changed"
     cost_held = cost_refined = None
@@ -1251,6 +1291,7 @@ def _warm_choice(held, refined, global_fit, margin):
     than the relative ``margin``; the global fit replaces the choice only if it is cheaper than
     refined by more than the margin.  ``margin >= 1`` keeps held.
     """
+
     def beats(new, old):
         return margin < 1 and new[4] < (1 - margin) * old[4]
 
@@ -1260,3 +1301,15 @@ def _warm_choice(held, refined, global_fit, margin):
     if beats(global_fit, refined):
         status, choice = "replaced", global_fit
     return status, choice[:4]
+
+
+def _held_choice(held, refined, global_fit, margin):
+    """``(status, (v, eb, C, cost))`` of a hold checked by a global search (see :func:`fit_block`).
+
+    Each argument is a VARPRO result ``(v, eb, C, cost)``.  The move test has refused the refinement,
+    so the choice is between held and the global fit only; the global fit has to beat the *refined*
+    cost by the relative ``margin``, so that landing in the refined basin is no way around the test.
+    """
+    if margin < 1 and abs(global_fit[3]) < (1 - margin) * abs(refined[3]):
+        return "replaced", tuple(global_fit)
+    return "held", tuple(held)
