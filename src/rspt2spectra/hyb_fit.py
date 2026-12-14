@@ -4,9 +4,10 @@ Fit a discrete bath to a real-frequency hybridization function.
 `fit_hyb` distributes a pool of bath states over the inequivalent blocks of
 the hybridization function and fits each block with `fit_block`: bath-energy
 guesses are seeded from the peaks of the hybridization spectrum, then
-optimized with the VARPRO basin-hopping search in
-:mod:`rspt2spectra.bath_optimizer`. When an MPI communicator is passed, each
-rank fits from its own seeds and the lowest-cost fit is kept.
+optimized with the VARPRO multi-start search in
+:mod:`rspt2spectra.bath_optimizer`. When an MPI communicator is passed, the
+ranks share one seed population and split its starts between them, so the fit
+does not depend on the number of ranks.
 """
 
 import functools
@@ -38,9 +39,9 @@ from .bath_optimizer import (
     _zero_model_cost,
     free_window,
     get_hyb_2,
-    get_v_and_eb_varpro_basin_hopping,
     get_v_and_eb_varpro_held,
     get_v_and_eb_varpro_local,
+    get_v_and_eb_varpro_multistart,
     max_bath_states,
 )
 from .fit_options import DEFAULT_ALLOC_TOL, DEFAULT_HYB_TOL
@@ -780,7 +781,7 @@ def allocation_error_curve(block_hyb, w, weight_fun, delta, sym, n_max):
     flipped the split on a near tie; the chained start follows the previous count's minimum, so the
     curve changes smoothly with the hybridization.
 
-    Each start is refined by the local minimizer of the basin-hopping walk, on the reduced VARPRO
+    Each start is refined by the local minimizer of the global search, on the reduced VARPRO
     cost; residues and constant are solved for exactly.  The cost is divided by the cost of the
     empty model, so blocks of different weight compare on the same scale, and the curve is made
     non-increasing (``n`` poles can always do what fewer did, with zero residues).  A mirrored
@@ -951,25 +952,26 @@ def fit_block(
     move_gate=True,
     global_check=False,
 ):
-    """Fit one hybridization block with VARPRO basin-hopping.
+    """Fit one hybridization block with the VARPRO multi-start search.
 
     Bath-energy seeds are drawn around the peaks of the block's spectral
-    trace (weighted by ``weight_fun``); each MPI rank uses its own RNG seed
-    and the lowest-cost fit across ranks is returned everywhere.
+    trace (weighted by ``weight_fun``), from one fixed RNG seed, so every MPI rank
+    holds the same population; the ranks split the search's starts between them
+    (:func:`rspt2spectra.bath_optimizer.get_v_and_eb_varpro_multistart`) and all
+    return the same fit.
 
     ``optimize_bath_energies`` (default ``True``): set ``False`` to freeze the bath
     energies at ``bath_guess`` and solve only the hoppings (least squares); the
-    basin-hopping search over energies is skipped. ``bath_guess`` is then required.
+    search over energies is skipped. ``bath_guess`` is then required.
 
     Warm start: with ``bath_guess`` given (the previous call's energies) and
     ``optimize_bath_energies`` on, three fits are compared: the guess itself ("held": energies
     unchanged, hoppings re-solved), the guess refined *locally* ("refined") and the global
-    basin-hopping fit ("replaced").  Held is kept unless the refinement is cheaper by more than the
+    multi-start fit ("replaced").  Held is kept unless the refinement is cheaper by more than the
     relative margin ``warm_accept_tol``; the global fit is taken only if it is cheaper than the
     refinement by more than the margin.  A margin of ``1`` holds the energies without computing the
     other two, and ``fit_hyb`` then also keeps the pole split.  All costs are those of the final
-    polish, so they compare.  The global search of a warm start takes ``WARM_BASIN_HOPS`` hops,
-    a cold one ``COLD_BASIN_HOPS``.
+    polish, so they compare.  Every global search quenches the ``SEARCH_STARTS`` cheapest seeds.
 
     Why held first: with the energies fixed, the hoppings are the minimum of a convex problem, so the
     bath follows the hybridization continuously.  Free energies sit on soft, near-degenerate minima
@@ -988,8 +990,8 @@ def fit_block(
     is open.  The caller closes the gate for the few fits after a move, whose motion is the move's own
     echo through the loop (see ``MOVE_SETTLE_FITS``).  Otherwise the energies are held and the global
     search is skipped -- unless ``global_check`` is on (the caller sets it on a new DFT potential).  Then
-    the global search runs anyway, with ``COLD_BASIN_HOPS`` and *without* the warm seed in its population
-    (the walk starts at the cheapest seed, so a seeded walk only finds the refined basin), and replaces
+    the global search runs anyway, *without* the warm seed in its population (the warm seed is the
+    cheapest start, and its quench is the refinement itself), and replaces
     held only if it beats the *refined* fit by the margin: a different, better basin, not the local
     relaxation the move test just refused.  A hold never searches the whole window otherwise, so a basin
     opened by a new potential or a wider fit window (``fit_unocc``: poles above E_F) would never be found.
@@ -1016,12 +1018,8 @@ def fit_block(
         The fitted constant hybridization offset.
     """
     rank = comm.rank if comm is not None else 0
-    size = comm.size if comm is not None else 1
-    # Set up a sequence of RNG seeds, so that each MPI rank gets its own unique seed, and therefore also initial guess.
-    base_seed = 12  # Just because
-    seed_sequence = np.random.SeedSequence(base_seed)
-    child_seeds = seed_sequence.spawn(size)
-    rng = np.random.default_rng(seed=child_seeds[rank])
+    # One seed population for every rank: the search splits its starts across the ranks.
+    rng = np.random.default_rng(SEED_POPULATION_SEED)
 
     if not optimize_bath_energies:
         # Freeze the energies at the supplied guess and solve only the hoppings.
@@ -1033,7 +1031,7 @@ def fit_block(
         if sym.particle_hole:
             eb_guess = _positive_half(eb_guess, delta)[None, :]
         eb_bounds = [(w[0], w[-1])] * eb_guess.shape[1]
-        v, bath_energies, C, min_cost = get_v_and_eb_varpro_basin_hopping(
+        v, bath_energies, C, min_cost = get_v_and_eb_varpro_multistart(
             w,
             delta,
             hyb,
@@ -1043,7 +1041,6 @@ def fit_block(
             regularization=regularization,
             weight_function=weight_fun,
             sym=sym,
-            rng=rng,
             optimize_bath_energies=False,
         )
         if comm is not None:
@@ -1116,8 +1113,8 @@ def fit_block(
         # symmetric sub-window the mirrored poles have to fit in.
         eb_guess = np.clip(np.abs(eb_guess), lo, hi)
     # The population without the warm seed: a global check must not start from the held energies.  The
-    # walk starts at the population's cheapest member, which a warm seed always is, and then only finds
-    # the basin a local refinement would (NiO t2g, Dec 2026: 6.9e-6 against a cold 3.9e-6).
+    # warm seed is the population's cheapest member, and its quench only finds the basin a local
+    # refinement would (NiO t2g, Dec 2026: 6.9e-6 against a cold 3.9e-6).
     eb_unseeded = np.sort(eb_guess, axis=1)
     warm_seed = None
     if bath_guess is not None:
@@ -1134,8 +1131,9 @@ def fit_block(
 
     eb_bounds = [(w[0], w[-1])] * n_free
 
-    def _global_search(niter, population):
-        fit = get_v_and_eb_varpro_basin_hopping(
+    def _global_search(population):
+        # Every rank gets the same fit: the search agrees on its best start across the ranks.
+        return get_v_and_eb_varpro_multistart(
             w,
             delta,
             hyb,
@@ -1145,14 +1143,8 @@ def fit_block(
             regularization=regularization,
             weight_function=weight_fun,
             sym=sym,
-            rng=rng,
-            niter=niter,
+            comm=comm,
         )
-        if comm is not None:
-            v_, eb_, C_, cost_ = fit
-            eb_, v_, C_, cost_ = comm.allreduce((eb_, v_, C_, cost_), op=_get_v_opt_op())
-            fit = (v_, eb_, C_, cost_)
-        return fit
 
     candidates = None
     if warm_seed is not None:
@@ -1177,7 +1169,7 @@ def fit_block(
             status, global_fit = "held", None
             v, bath_energies, C, min_cost = held
             if checked:
-                global_fit = _global_search(COLD_BASIN_HOPS, eb_unseeded)
+                global_fit = _global_search(eb_unseeded)
                 status, (v, bath_energies, C, min_cost) = _held_choice(held, refined, global_fit, warm_accept_tol)
             if warm_start_info is not None:
                 warm_start_info.update({"status": status, "cost held": abs(held[3]), **measures})
@@ -1198,12 +1190,7 @@ def fit_block(
         if warm_start_info is not None:
             warm_start_info.update(measures)
 
-    if global_check:
-        v, bath_energies, C, min_cost = _global_search(COLD_BASIN_HOPS, eb_unseeded)
-    else:
-        v, bath_energies, C, min_cost = _global_search(
-            COLD_BASIN_HOPS if warm_seed is None else WARM_BASIN_HOPS, eb_guess
-        )
+    v, bath_energies, C, min_cost = _global_search(eb_unseeded if global_check else eb_guess)
 
     status = "cold" if bath_guess is None else "state count changed"
     cost_held = cost_refined = None
@@ -1277,11 +1264,8 @@ def _fmt_measures(m):
     return f"inject {m['inject']:.2e}, motion {m['motion']:.2e}, gate {m['gate']}"
 
 
-#: Basin-hopping hops of a global search without a usable warm start.
-COLD_BASIN_HOPS = 150
-#: Hops of the global search on a warm start.  It only has to find a basin clearly better than the
-#: refinement (by the margin), not polish one.
-WARM_BASIN_HOPS = 50
+#: Seed of the bath-energy seed population; the same on every rank, so the ranks split one search.
+SEED_POPULATION_SEED = 12
 
 
 def _warm_choice(held, refined, global_fit, margin):

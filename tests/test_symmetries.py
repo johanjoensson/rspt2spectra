@@ -13,8 +13,8 @@ from rspt2spectra.bath_optimizer import (
     _varpro_inner_solve,
     expand_eb,
     free_window,
-    get_v_and_eb_varpro_basin_hopping,
     get_v_and_eb_varpro_held,
+    get_v_and_eb_varpro_multistart,
     max_bath_states,
     moment_weights,
 )
@@ -308,7 +308,7 @@ def test_fitted_bath_is_mirror_symmetric_through_the_optimizer():
     sym = detect_block_symmetry(W, hyb)
     assert sym.particle_hole
     seeds = np.sort(np.random.default_rng(3).uniform(0.4, 3.0, size=(8, 2)), axis=1)
-    v, eb, C, _ = get_v_and_eb_varpro_basin_hopping(
+    v, eb, C, _ = get_v_and_eb_varpro_multistart(
         W,
         DELTA,
         hyb,
@@ -318,7 +318,6 @@ def test_fitted_bath_is_mirror_symmetric_through_the_optimizer():
         regularization=None,
         weight_function=np.ones_like,
         sym=sym,
-        rng=np.random.default_rng(1),
     )
     assert len(eb) == 4
     assert np.allclose(eb, -eb[::-1], atol=1e-12)
@@ -608,7 +607,7 @@ def test_the_unpaired_pole_keeps_a_symmetric_residue_through_the_polish():
 
     sym = replace(detect_block_symmetry(w, hyb), zero_pole=True)
     assert sym.particle_hole
-    v, eb_fit, C, _ = get_v_and_eb_varpro_basin_hopping(
+    v, eb_fit, C, _ = get_v_and_eb_varpro_multistart(
         w,
         DELTA,
         hyb,
@@ -618,7 +617,6 @@ def test_the_unpaired_pole_keeps_a_symmetric_residue_through_the_polish():
         regularization=None,
         weight_function=lambda x: 1.0 / (1.0 + (x - 1.0) ** 2),
         sym=sym,
-        rng=np.random.default_rng(1),
     )
     A_fit = _psd(v)
     zero = len(eb_fit) // 2

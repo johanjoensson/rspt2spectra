@@ -2,7 +2,7 @@
 
 """Fit discrete bath models to (off-diagonal) hybridization functions.
 
-The active optimizers are `get_v_and_eb_varpro_basin_hopping` and
+The active optimizers are `get_v_and_eb_varpro_multistart` and
 `get_v_and_eb_differential_evolution`: both search only over bath energies
 (reparametrized as gaps to enforce ordering and minimum separation) while the
 hopping residues and a constant Hermitian shift are solved analytically at
@@ -16,7 +16,6 @@ import numpy as np
 from scipy.optimize import (
     Bounds,
     LinearConstraint,
-    basinhopping,
     differential_evolution,
     minimize,
 )
@@ -1119,13 +1118,13 @@ def _gap_cost_and_grad(grad_fun, z, hyb, weight_array, W_mn, sym):
 #: kept or compared: converges to ~1e-4 Ry in the NiO eg minima (1e-6 stopped up to 2 delta short).
 REFINE_TOL = 1e-7
 
-#: The same for the quenches of the basin-hopping walk and the allocation proxy, which only have to
+#: The same for the quenches of the global search and the allocation proxy, which only have to
 #: tell basins apart: about five times cheaper per quench than `REFINE_TOL` there.
 SEARCH_TOL = 1e-5
 
 
 def _local_minimizer_kwargs(gap_bounds, tol=REFINE_TOL):
-    """Return the local minimizer used inside basin-hopping, and alone for a warm start.
+    """Return the local minimizer of the global search's quenches, also used alone for a warm start.
 
     Its objective is the relative cost of :func:`_gap_cost_and_grad`.
     """
@@ -1160,15 +1159,6 @@ def _pin_into_window(p, w_min, w_max, delta):
     k = np.arange(n)
     eb = np.maximum(np.minimum(eb, w_max - (n - 1 - k) * delta), w_min + k * delta)
     return _eb_to_gaps(eb, delta)
-
-
-def _in_window_test(w_max):
-    """Basin-hopping ``accept_test`` that rejects a minimum whose top pole left the window."""
-
-    def _test(f_new, x_new, f_old, x_old):
-        return bool(np.sum(x_new) <= w_max)
-
-    return _test
 
 
 def _polish_guarded(gap_x, z, hyb, gamma, regularization, weight_array, W_mn, sym, gap_bounds):
@@ -1249,17 +1239,17 @@ def get_v_and_eb_varpro_local(
     max_moment=3,
     full_gradient=True,
 ):
-    """Refine a bath fit locally from the bath energies ``eb0``: no basin-hopping.
+    """Refine a bath fit locally from the bath energies ``eb0``: no global search.
 
-    The warm-start counterpart of :func:`get_v_and_eb_varpro_basin_hopping`: the same
-    gap-parametrized L-BFGS-B minimizer that basin-hopping runs at each hop, started
+    The warm-start counterpart of :func:`get_v_and_eb_varpro_multistart`: the same
+    gap-parametrized L-BFGS-B minimizer that the global search runs from each start, started
     from ``eb0`` (one ``(n_eb,)`` set of free energies -- the positive half for a
     mirrored bath), followed by the same SLSQP polish of eb, V and C. It stays in the
     basin ``eb0`` lies in, which is what keeps a refit of a slightly changed
     hybridization from jumping to a different, near-degenerate minimum. It draws no
     random numbers, so every MPI rank gets the identical result.
 
-    Returns ``(v, eb, C, cost)`` over the *full* pole set, like the basin-hopping fit.
+    Returns ``(v, eb, C, cost)`` over the *full* pole set, like the global search.
     """
     grad_fun = _varpro_cost_and_full_grad if full_gradient else _varpro_cost_and_grad
     eb0 = np.sort(np.asarray(eb0, dtype=float))
@@ -1316,7 +1306,47 @@ def get_v_and_eb_varpro_held(
     )
 
 
-def get_v_and_eb_varpro_basin_hopping(
+#: Starts of a global search: the cheapest of the seed population, each quenched by the local
+#: minimizer (see :func:`get_v_and_eb_varpro_multistart`).  On NiO, CoO, alpha-Ce, FM-Gd and AFM NiO
+#: blocks of 4-20 poles (Dec 2026), 32 starts found the best basin of every block (worst case within
+#: 16 % of the best found by anything, the old 150-hop walk up to 3x off) at a fifth of its evaluations.
+SEARCH_STARTS = 32
+
+
+def _in_window(x, w_max):
+    """Whether the top pole of a gap vector lies inside the window, up to rounding."""
+    return bool(np.sum(x) <= w_max + 1e-9 * max(1.0, abs(w_max)))
+
+
+def _quench(fg, x0, gap_bounds, w_min, w_max, delta):
+    """Locally minimize the reduced cost ``fg`` from the gap vector ``x0``: ``(in_window, cost, x)``.
+
+    The minimizer bounds each gap, not their sum, so its top poles can end past ``w_max`` with ~zero
+    residue.  Such a minimum is pinned back into the window (:func:`_pin_into_window`) and quenched once
+    more, as :func:`_finish_gap_fit` does for the returned fit; counted as a failure instead, a crowded
+    block (20 poles at the minimum separation) lost most of its good starts.  When the hybridization has
+    a pole just outside the window (a window cut at E_F), the second quench runs off to it again; then
+    the pinned set itself is the candidate, priced at its own cost -- the cost of a set with poles past
+    the window says nothing about any fit the window allows.  ``in_window`` is ``False`` only if even
+    the pinned set is not (which :func:`_pin_into_window` rules out up to rounding).
+    """
+    kwargs = _local_minimizer_kwargs(gap_bounds, tol=SEARCH_TOL)
+    res = minimize(fg, x0, **kwargs)
+    if _in_window(res.x, w_max):
+        return True, float(res.fun), res.x
+    pinned = _pin_into_window(res.x, w_min, w_max, delta)
+    res = minimize(fg, pinned, **kwargs)
+    if _in_window(res.x, w_max):
+        return True, float(res.fun), res.x
+    return _in_window(pinned, w_max), float(fg(pinned)[0]), pinned
+
+
+def _best_quench(quenches):
+    """Return the best of ``(in_window, cost, x)`` quenches: in the window first, then the lowest cost."""
+    return min(quenches, key=lambda q: (not q[0], q[1]))
+
+
+def get_v_and_eb_varpro_multistart(
     w,
     delta,
     hyb,
@@ -1328,19 +1358,32 @@ def get_v_and_eb_varpro_basin_hopping(
     sym,
     max_moment=3,
     full_gradient=True,
-    rng=None,
     optimize_bath_energies=True,
-    niter=150,
+    n_starts=SEARCH_STARTS,
+    comm=None,
 ):
-    """Fit bath energies with VARPRO basin-hopping.
+    """Fit bath energies with a VARPRO multi-start search.
 
     Optimizes only over bath energies, with residues solved analytically via
-    lstsq + PSD projection at each step.
+    lstsq + PSD projection at each step.  The seeds ``ebs`` (one row per seed) are
+    ranked by their reduced cost, and the ``n_starts`` cheapest are each refined by the
+    local minimizer (L-BFGS-B on the gap vector, :func:`scipy.optimize.minimize`); the
+    best minimum inside the window is then polished (:func:`_finish_gap_fit`: SLSQP on eb,
+    V and C, and dead poles re-seated).
 
-    The search space shrinks from n_bath*(1 + n_imp^2) to n_bath, with each
-    evaluation costing one lstsq + eigh solve.  After basin-hopping, a final
-    SLSQP polish refines both energies and hoppings jointly with the analytic
-    Jacobian.
+    Why multi-start, not basin hopping: the seeds are drawn around the peaks of the
+    hybridization, so they already sample its basins, and the exact gradient refines each
+    one in ~30 evaluations.  A basin-hopping walk from the cheapest seed (scipy's default
+    step, T from the spread of the seed costs) never improved on its first quench in
+    tests on NiO; tuned (step 2-4 delta, T 0.01-0.03 of the cost) it stayed in a basin up
+    to 50 % worse on NiO and alpha-Ce blocks where 32 independent starts did not, and
+    after a multi-start it found nothing better (Dec 2026).
+
+    ``comm`` (an MPI communicator, optional) splits the starts across its ranks; every
+    rank must pass the same ``ebs``.  Each rank quenches every ``size``-th start, the
+    ranks agree on the best quench, and every rank polishes that one, so the result does
+    not depend on the number of ranks.  Nothing here draws random numbers: the seeds
+    decide the result.
 
     ``full_gradient`` (default True) uses the exact total-derivative gradient of
     the reduced cost (`_varpro_cost_and_full_grad`), which propagates the eb
@@ -1348,23 +1391,16 @@ def get_v_and_eb_varpro_basin_hopping(
     the cheaper Kaufman approximation (`_varpro_cost_and_grad`), which treats the
     solved residues as fixed and gives a less accurate search direction.
 
-    ``rng`` seeds :func:`scipy.optimize.basinhopping`'s random displacement walk.
-    Pass a :class:`numpy.random.Generator` (the caller's per-rank one) to make the
-    fit reproducible -- with ``rng=None`` basin-hopping draws from the unseeded
-    process-global RNG, so two fits of the *same* hybridization return different
-    bath energies whenever the block has competing local minima.
-
     ``optimize_bath_energies`` (default ``True``): set ``False`` to freeze the bath
     energies at ``ebs[0]`` and solve only the hoppings and the constant offset
-    (:func:`get_v_and_eb_varpro_held`). No basin-hopping -- the returned energies are
+    (:func:`get_v_and_eb_varpro_held`). No search -- the returned energies are
     exactly the ones passed in (clipped into the window).
 
     ``sym`` is the block's :class:`rspt2spectra.symmetries.BlockSymmetry`.  With
     particle-hole symmetry ``ebs`` holds only the positive half of the bath and
     the returned energies are the full mirrored set.
 
-    ``niter``: hops of the walk.  A warm start with a basin memory needs fewer: the minima near the
-    previous bath are searched deterministically there, and the walk is only a backstop.
+    Returns ``(v, eb, C, cost)`` over the *full* pole set.
     """
     grad_fun = _varpro_cost_and_full_grad if full_gradient else _varpro_cost_and_grad
     n_eb = ebs.shape[1]
@@ -1400,41 +1436,31 @@ def get_v_and_eb_varpro_basin_hopping(
     gap_bounds = _gap_bounds(lo, hi, n_eb, delta)
     gap_seeds = np.array([_repair_gaps(_eb_to_gaps(eb, delta), lo, hi, delta) for eb in ebs])
 
-    initial_costs = np.array(
-        [_varpro_cost_and_grad(_gaps_to_eb(p), z, hyb, weight_array, W_mn, sym)[0] for p in gap_seeds]
-    )
-    # The hops run on the relative cost of `_gap_cost_and_grad`: put T on that scale.
-    scale = _zero_model_cost(hyb, weight_array, W_mn)
-    initial_costs = initial_costs / (scale if scale > 0 else 1.0)
-    mean_cost = np.mean(initial_costs)
-    stddev_cost = np.std(initial_costs)
-    T = max(stddev_cost, 1e-3 * abs(mean_cost))
+    rank, size = (0, 1) if comm is None else (comm.rank, comm.size)
 
-    x0 = gap_seeds[np.argmin(initial_costs)]
+    # Every rank prices every size-th seed; a seed's cost does not depend on which rank prices it.
+    def price(seeds):
+        return [_varpro_cost_and_grad(_gaps_to_eb(p), z, hyb, weight_array, W_mn, sym)[0] for p in seeds]
+
+    initial_costs = np.empty(len(gap_seeds))
+    if comm is None:
+        initial_costs[:] = price(gap_seeds)
+    else:
+        for r, costs in enumerate(comm.allgather(price(gap_seeds[rank::size]))):
+            initial_costs[r::size] = costs
+    # A stable sort: equal costs keep the seed order, so every rank ranks the seeds alike.
+    starts = gap_seeds[np.argsort(initial_costs, kind="stable")[: max(1, n_starts)]]
 
     _fg = _gap_cost_and_grad(grad_fun, z, hyb, weight_array, W_mn, sym)
-
-    # L-BFGS-B (box bounds only) explores: it gives markedly better minima here
-    # than a constrained SLSQP.  Box bounds do not cap the largest energy, though
-    # (a cumulative sum can overshoot w_max), and an out-of-window pole has ~zero
-    # residue, so nothing pulls it back: such a minimum is a fit with fewer poles.
-    # The accept test keeps the walk out of those; the initial quench is stored
-    # unconditionally, so `_finish_gap_fit` still repairs a stray pole by moving
-    # only that pole (never the whole set), polishes eb, V and C, and re-seats
-    # poles left without residue.
-    res = basinhopping(
-        _fg,
-        x0,
-        niter=niter,
-        T=T,
-        minimizer_kwargs=_local_minimizer_kwargs(gap_bounds, tol=SEARCH_TOL),
-        accept_test=_in_window_test(hi),
-        disp=False,
-        rng=rng,
-    )
+    # With more ranks than starts the spare ones repeat a start: harmless, and every rank has a result.
+    mine = starts[rank::size] if rank < len(starts) else starts[rank % len(starts) :][:1]
+    best = _best_quench([_quench(_fg, x0, gap_bounds, lo, hi, delta) for x0 in mine])
+    if comm is not None:
+        # The first of equal results wins (min keeps the first), and allgather orders them by rank.
+        best = _best_quench(comm.allgather(best))
 
     # No merge: the gap constraint already guarantees separation >= delta.
-    return _finish_gap_fit(res.x, z, hyb, gamma, regularization, weight_array, W_mn, sym, gap_bounds, delta, _fg)
+    return _finish_gap_fit(best[2], z, hyb, gamma, regularization, weight_array, W_mn, sym, gap_bounds, delta, _fg)
 
 
 def get_v_and_eb_differential_evolution(

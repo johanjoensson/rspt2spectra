@@ -103,7 +103,7 @@ def test_a_pole_with_no_residue_is_reseated_into_the_band(setup):
     assert cost < held[3]
 
 
-def test_basin_hopping_returns_live_in_window_poles_for_a_broad_band(setup):
+def test_the_global_search_returns_live_in_window_poles_for_a_broad_band(setup):
     hyb = setup[0]
     for n in (12, 16):
         eb, v, _ = fit_block(hyb, W, DELTA, n, 0.0, SYM, None, False, np.ones_like)
@@ -112,7 +112,36 @@ def test_basin_hopping_returns_live_in_window_poles_for_a_broad_band(setup):
         assert bo._dead_poles(v).size == 0, eb
 
 
-def test_the_accept_test_rejects_a_minimum_past_the_window():
-    test = bo._in_window_test(2.0)
-    assert test(f_new=0.0, x_new=np.array([-1.0, 1.0, 1.0]), f_old=1.0, x_old=None)
-    assert not test(f_new=0.0, x_new=np.array([-1.0, 1.0, 2.5]), f_old=1.0, x_old=None)
+def test_a_quench_past_the_window_is_pinned_back_and_requenched(setup):
+    # A quench whose top pole leaves the window has a ~zero residue there; counted as a failure it
+    # cost a crowded block most of its starts.  _quench pins it back and quenches again.
+    _, _, _, _, fg = setup
+    n = 12
+    gap_bounds = bo._gap_bounds(W[0], W[-1], n, DELTA)
+    x0 = bo._eb_to_gaps(np.linspace(1.6, 2.45, n), DELTA)  # all poles far above the band
+    in_window, cost, x = bo._quench(fg, x0, gap_bounds, W[0], W[-1], DELTA)
+    assert in_window and np.sum(x) <= W[-1] + 1e-9
+    assert np.isfinite(cost) and cost < fg(x0)[0]
+
+
+def test_the_best_quench_prefers_the_window_then_the_cost():
+    inside_dear, inside_cheap, outside = (True, 2.0, "a"), (True, 1.0, "b"), (False, 0.5, "c")
+    assert bo._best_quench([inside_dear, outside, inside_cheap]) is inside_cheap
+    assert bo._best_quench([outside, (False, 0.7, "d")])[2] == "c"
+
+
+def test_a_pole_past_a_window_cut_does_not_drag_the_fit_to_the_far_edge():
+    # One pole at +0.4 seen through a window cut at E_F (wrapper multishell test, Dec 2026): every
+    # quench runs off to the pole, and so does the re-quench after pinning.  Ranked by their cost with
+    # a pole past the window, the starts picked a set that polished to two poles at the far edge
+    # (relative error 0.29); priced as pinned, the fit keeps the pole at the cut (0.21, as one pole).
+    w = np.linspace(-3, 3, 200)
+    hyb = (0.16 / (w + 0.05j - 0.4))[:, None, None]
+    cut = w <= 0
+
+    def rel_error(n):
+        eb, v, C = fit_block(hyb[cut], w[cut], 0.05, n, 0.01, SYM, None, False, np.ones_like)
+        model = bo.get_hyb_2(w[cut] + 0.05j, eb[None], v[None], C=C)[0]
+        return np.sum(np.abs(hyb[cut] - model) ** 2) / np.sum(np.abs(hyb[cut]) ** 2)
+
+    assert rel_error(2) <= rel_error(1) * (1 + 1e-3)

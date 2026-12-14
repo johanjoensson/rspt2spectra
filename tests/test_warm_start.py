@@ -95,26 +95,32 @@ def test_a_margin_of_one_holds_without_the_other_fits(previous, monkeypatch):
         raise AssertionError("a margin of 1 must not search")
 
     monkeypatch.setattr(hyb_fit, "get_v_and_eb_varpro_local", refuse)
-    monkeypatch.setattr(hyb_fit, "get_v_and_eb_varpro_basin_hopping", refuse)
+    monkeypatch.setattr(hyb_fit, "get_v_and_eb_varpro_multistart", refuse)
     eb, info = _fit(1.3, bath_guess=previous, warm_accept_tol=1.0)
     assert info["status"] == "held" and "cost global" not in info
     np.testing.assert_allclose(np.sort(eb), np.sort(previous), atol=1e-12)
 
 
-def test_the_global_search_of_a_warm_start_is_shorter(previous, monkeypatch):
-    hops = []
-    real = hyb_fit.get_v_and_eb_varpro_basin_hopping
+def test_a_global_check_searches_without_the_warm_seed(previous, monkeypatch):
+    # The warm seed is the cheapest start, and its quench is the refinement itself: a global check
+    # has to search the rest of the population.  A plain warm search keeps it.
+    populations = []
+    real = hyb_fit.get_v_and_eb_varpro_multistart
 
-    def counting(*args, **kwargs):
-        hops.append(kwargs.get("niter"))
-        return real(*args, **kwargs)
+    def recording(w, delta, hyb, population, *args, **kwargs):
+        populations.append(np.array(population))
+        return real(w, delta, hyb, population, *args, **kwargs)
 
-    monkeypatch.setattr(hyb_fit, "get_v_and_eb_varpro_basin_hopping", counting)
-    _fit(1.002)
-    _fit(1.002, bath_guess=previous)
-    _fit(1.002, bath_guess=previous[:1])  # another state count: a cold search
-    assert hops == [hyb_fit.COLD_BASIN_HOPS, hyb_fit.WARM_BASIN_HOPS, hyb_fit.COLD_BASIN_HOPS]
-    assert hyb_fit.WARM_BASIN_HOPS < hyb_fit.COLD_BASIN_HOPS
+    monkeypatch.setattr(hyb_fit, "get_v_and_eb_varpro_multistart", recording)
+    warm = np.sort(previous)
+
+    def has_warm_seed(population):
+        return any(np.allclose(row, warm) for row in population)
+
+    _fit(1.002, bath_guess=previous, warm_accept_tol=0.0)
+    assert has_warm_seed(populations[-1])
+    _fit(1.002, bath_guess=previous, warm_accept_tol=0.0, global_check=True)
+    assert not has_warm_seed(populations[-1])
 
 
 def _shifted_peaks(shift):
@@ -212,7 +218,7 @@ def _refuse_global(monkeypatch):
     def refuse(*args, **kwargs):
         raise AssertionError("the energies may not move: no global search")
 
-    monkeypatch.setattr(hyb_fit, "get_v_and_eb_varpro_basin_hopping", refuse)
+    monkeypatch.setattr(hyb_fit, "get_v_and_eb_varpro_multistart", refuse)
 
 
 def test_a_hybridization_that_did_not_move_holds_even_past_the_margin(previous_fit, monkeypatch):

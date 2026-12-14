@@ -1,3 +1,4 @@
+import threading
 from types import SimpleNamespace
 
 import numpy as np
@@ -18,7 +19,7 @@ from rspt2spectra.bath_optimizer import (
     get_hyb,
     get_hyb_2,
     get_v_and_eb_differential_evolution,
-    get_v_and_eb_varpro_basin_hopping,
+    get_v_and_eb_varpro_multistart,
     inroll,
     inroll_C,
     merge_bath_states,
@@ -474,7 +475,7 @@ def test_fit_enforces_min_separation_no_merge():
     ebs = np.sort(rng.uniform(-4, 4, size=(40, n_eb)), axis=1)
     eb_restrictions = [(wgrid[0], wgrid[-1])] * n_eb
 
-    _, eb_final, _, _ = get_v_and_eb_varpro_basin_hopping(
+    _, eb_final, _, _ = get_v_and_eb_varpro_multistart(
         wgrid,
         d,
         hyb_syn,
@@ -484,8 +485,6 @@ def test_fit_enforces_min_separation_no_merge():
         regularization=None,
         weight_function=np.ones_like,
         sym=trivial_symmetry(hyb_syn.shape[1]),
-        # Seed basin hopping too: unseeded, about 1 in 15 runs misses a pole.
-        rng=np.random.default_rng(0),
     )
 
     gaps = np.diff(np.sort(eb_final))
@@ -587,7 +586,7 @@ def test_fit_caps_states_to_window_without_failing():
 
     n_req = n_max + 6  # ask for more than can fit
     ebs = np.sort(rng.uniform(w_min, w_max, size=(8, n_req)), axis=1)
-    _, eb_final, _, _ = get_v_and_eb_varpro_basin_hopping(
+    _, eb_final, _, _ = get_v_and_eb_varpro_multistart(
         wgrid,
         d,
         hyb_syn,
@@ -597,7 +596,6 @@ def test_fit_caps_states_to_window_without_failing():
         regularization=None,
         weight_function=lambda x: 1.0 / (1.0 + x**2),
         sym=trivial_symmetry(hyb_syn.shape[1]),
-        rng=np.random.default_rng(0),
     )
     assert eb_final.shape[0] <= n_max
     # Edge-packed fit: top state sits at w_max up to the SLSQP constraint tolerance.
@@ -625,7 +623,7 @@ def test_repair_gaps_projects_into_window():
 @pytest.mark.parametrize(
     "optimizer",
     [
-        get_v_and_eb_varpro_basin_hopping,
+        get_v_and_eb_varpro_multistart,
         get_v_and_eb_differential_evolution,
     ],
 )
@@ -700,36 +698,75 @@ def test_varpro_full_gradient_matches_finite_difference():
             assert rel < 1e-5, f"n_imp={n_imp} complex={complex_v}: full-grad rel err {rel:.2e}"
 
 
-def test_basin_hopping_is_reproducible_with_an_rng():
-    # basinhopping's random-displacement walk draws from the process-global RNG when
-    # rng=None, so two fits of the SAME hybridization can land in different local minima.
-    # Passing an rng makes the search reproducible.
+class _ThreadComm:
+    """Just enough of an MPI communicator for the multi-start search: ``rank``, ``size``, ``allgather``.
+
+    Each "rank" runs in its own thread; ``allgather`` meets the others at a barrier.
+    """
+
+    def __init__(self, rank, shared):
+        self.rank, self.size, self._shared = rank, shared["size"], shared
+
+    def allgather(self, value):
+        self._shared["values"][self.rank] = value
+        self._shared["barrier"].wait()
+        return list(self._shared["values"])
+
+
+def _multistart_problem():
     rng = np.random.default_rng(0)
     wgrid = np.linspace(-5, 5, 301)
     d = 0.1
-    z = wgrid + 1j * d
     true_eb = np.array([-2.3, -0.4, 1.1, 2.6])
     true_v = np.array([0.6, 0.9, 0.5, 0.7]).reshape(-1, 1)
-    hyb_syn = get_hyb(z, true_eb, true_v)
-    n_eb = true_eb.shape[0]
-    ebs = np.sort(rng.uniform(-4, 4, size=(20, n_eb)), axis=1)
-    eb_restrictions = [(wgrid[0], wgrid[-1])] * n_eb
+    hyb_syn = get_hyb(wgrid + 1j * d, true_eb, true_v)
+    ebs = np.sort(rng.uniform(-4, 4, size=(20, true_eb.shape[0])), axis=1)
+    return wgrid, d, hyb_syn, ebs
 
-    def _fit(seed):
-        return get_v_and_eb_varpro_basin_hopping(
-            wgrid,
-            d,
-            hyb_syn,
-            ebs,
-            eb_restrictions,
-            gamma=0.0,
-            regularization=None,
-            weight_function=np.ones_like,
-            sym=trivial_symmetry(hyb_syn.shape[1]),
-            rng=np.random.default_rng(seed),
-        )[1]
 
-    np.testing.assert_array_equal(_fit(7), _fit(7))
+def _multistart_fit(problem, comm=None, n_starts=8):
+    wgrid, d, hyb_syn, ebs = problem
+    return get_v_and_eb_varpro_multistart(
+        wgrid,
+        d,
+        hyb_syn,
+        ebs,
+        [(wgrid[0], wgrid[-1])] * ebs.shape[1],
+        gamma=0.0,
+        regularization=None,
+        weight_function=np.ones_like,
+        sym=trivial_symmetry(hyb_syn.shape[1]),
+        n_starts=n_starts,
+        comm=comm,
+    )
+
+
+def test_the_multistart_search_is_deterministic():
+    # No random numbers: the seeds decide the fit, so the same hybridization gives the same bath.
+    problem = _multistart_problem()
+    np.testing.assert_array_equal(_multistart_fit(problem)[1], _multistart_fit(problem)[1])
+
+
+@pytest.mark.parametrize("size", [2, 3, 11])
+def test_the_multistart_fit_does_not_depend_on_the_number_of_ranks(size):
+    # The ranks split the starts, agree on the best quench and all polish that one: every rank
+    # returns the serial fit, also with more ranks than starts (11 > 8).
+    problem = _multistart_problem()
+    serial = _multistart_fit(problem)
+    shared = {"size": size, "values": [None] * size, "barrier": threading.Barrier(size)}
+    results = [None] * size
+
+    def run(rank):
+        results[rank] = _multistart_fit(problem, comm=_ThreadComm(rank, shared))
+
+    threads = [threading.Thread(target=run, args=(r,)) for r in range(size)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    for result in results:
+        np.testing.assert_array_equal(result[1], serial[1])
+        assert result[3] == serial[3]
 
 
 def test_freeze_bath_energies_solves_only_hoppings():
@@ -745,7 +782,7 @@ def test_freeze_bath_energies_solves_only_hoppings():
     frozen = np.sort(true_eb + np.array([0.05, -0.03, 0.02, -0.04]))
 
     def _frozen_fit(eb):
-        return get_v_and_eb_varpro_basin_hopping(
+        return get_v_and_eb_varpro_multistart(
             wgrid,
             d,
             hyb_syn,
