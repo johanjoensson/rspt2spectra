@@ -42,7 +42,7 @@ def test_a_changed_fit_input_changes_the_key(changed):
 
 @pytest.mark.parametrize(
     "changed",
-    [{"warm_start": False}, {"freeze_bath_energies": True}, {"bath_geometry": "star"}],
+    [{"warm_start": False}, {"warm_tol": 1.0}, {"bath_geometry": "star"}],
 )
 def test_how_the_fit_is_started_or_arranged_does_not(changed):
     assert _key(options=replace(FitOptions(), **changed)) == _key()

@@ -50,13 +50,12 @@ DEFAULT_ED_PROBE_DETS = 10_000
 #: kept unless another candidate is cheaper by more than this relative margin.
 DEFAULT_ED_SWITCH_MARGIN = 0.1
 
-#: The default ``basin_memory``: how many distinct local minima of each block's fit the warm start
-#: remembers across calls (the chosen one included).  Every call refines them all on the new
-#: hybridization, searches the incumbent's neighbourhood along its softest directions, and keeps the
-#: incumbent unless another is cheaper by more than ``warm_tol`` (more for a basin it recently left).
-#: ``0`` disables the memory and the neighbour search (the behaviour before Dec 2026).  See
-#: :func:`rspt2spectra.hyb_fit.fit_block`.
-DEFAULT_BASIN_MEMORY = 4
+#: Solver-line options that were removed, with what to do instead.  Named so that an old line fails
+#: with a pointer, not as an unknown word.
+REMOVED_OPTIONS = {
+    "basin_memory": "the warm start no longer remembers basins (Dec 2026); delete it from the solver line",
+    "bath_prox": "the warm start no longer damps the bath (Dec 2026); delete it from the solver line",
+}
 
 #: The default ``alloc_tol``: under ``bath_alloc measured`` a warm start keeps the previous fit's
 #: pole split unless another split's measured error is lower by more than this relative margin.
@@ -90,20 +89,13 @@ class FitOptions:
     bath_geometry: str = "peeled_linked_chain"
     #: Fit the unoccupied bath states too (default: the occupied ones only).
     fit_unocc: bool = False
-    #: Hold the bath energies at the previous fit and re-solve only the hoppings.
-    freeze_bath_energies: bool = False
     #: Seed the fit with the previous fit's bath energies.
     warm_start: bool = True
-    #: The bath stays in the previous fit's basin (refined locally) unless a global search beats it
-    #: by more than this relative margin (1 never leaves the basin).
+    #: Warm-start margin: the previous bath energies are held (only the hoppings re-solved) unless a
+    #: local refinement is cheaper by more than this relative margin; the global fit is taken only if
+    #: it is cheaper than the refinement by more than the margin.  1 always holds, and keeps the pole
+    #: split, without computing the other fits (the solver-line flag ``freeze_bath_energies``).
     warm_tol: float = 0.05
-    #: Distinct local minima per block remembered across calls (see :data:`DEFAULT_BASIN_MEMORY`).
-    basin_memory: int = DEFAULT_BASIN_MEMORY
-    #: Damping of the warm start, in ``[0, 1)``: along its softest direction the bath takes only
-    #: ``1 - bath_prox`` of the step to its basin's minimum per call (stiffer directions more).  The
-    #: penalty is scaled by the measured curvature every call and vanishes at a fixed point.
-    #: ``0`` (default) is off; ``0.5`` halves the soft step.
-    bath_prox: float = 0.0
     #: Tikhonov regularisation of the hopping amplitudes.
     gamma: float = 0.01
     #: Name in :data:`rspt2spectra.weight_functions.weight_functions`.
@@ -146,14 +138,10 @@ class FitOptions:
             raise ValueError(f"warm_tol must be between 0 and 1, got {self.warm_tol!r}")
         if not 0 <= self.alloc_tol <= 1:
             raise ValueError(f"alloc_tol must be between 0 and 1, got {self.alloc_tol!r}")
-        if int(self.basin_memory) != self.basin_memory or self.basin_memory < 0:
-            raise ValueError(f"basin_memory must be a whole number of at least 0, got {self.basin_memory!r}")
-        if not 0 <= self.bath_prox < 1:
-            raise ValueError(f"bath_prox must be at least 0 and below 1, got {self.bath_prox!r}")
-        if self.freeze_bath_energies and not self.warm_start:
+        if self.warm_tol >= 1 and not self.warm_start:
             raise ValueError(
-                "freeze_bath_energies and cold_fit contradict each other: freezing holds the previous "
-                "iteration's bath energies, a cold fit ignores them."
+                "freeze_bath_energies (warm_tol 1) and cold_fit contradict each other: freezing holds "
+                "the previous iteration's bath energies, a cold fit ignores them."
             )
         if not np.isfinite(self.symm_prec) or self.symm_prec < 0:
             raise ValueError(f"symm_prec must be a finite number that is not negative, got {self.symm_prec!r}")
@@ -195,11 +183,8 @@ class FitOptions:
 _LABELS = (
     ("bath_geometry", "Bath geometry"),
     ("fit_unocc", "Fit unoccupied states"),
-    ("freeze_bath_energies", "Freeze bath energies"),
     ("warm_start", "Warm-start bath fit"),
     ("warm_tol", "Warm-start margin"),
-    ("basin_memory", "Remembered fit minima per block"),
-    ("bath_prox", "Warm-start damping of the soft step"),
     ("gamma", "Fit regularization gamma"),
     ("weight_function", "Fitting weight function"),
     ("weight", "Fitting weight factor"),
@@ -236,8 +221,6 @@ def _word(choices):
 #: Tokens that take the next token as a value, and how that value is read.
 _VALUED = {
     "warm_tol": ("warm_tol", _number),
-    "basin_memory": ("basin_memory", lambda option, token: int(_number(option, token))),
-    "bath_prox": ("bath_prox", _number),
     "gamma": ("gamma", _number),
     "weight": ("weight", _number),
     "weight_w0": ("weight_w0", _number),
@@ -257,7 +240,6 @@ _VALUED = {
 _FLAGS = {
     "fit_unocc": ("fit_unocc", True),
     "fit_occ": ("fit_unocc", False),
-    "freeze_bath_energies": ("freeze_bath_energies", True),
     "cold_fit": ("warm_start", False),
 }
 
@@ -285,17 +267,22 @@ def parse_fit_tokens(tokens):
     """
     values = {}
     unused = []
+    freeze = None
     i = 0
     while i < len(tokens):
         token = tokens[i]
         word = token.lower()
         if word in _GEOMETRY_TOKENS:
             values["bath_geometry"] = _GEOMETRY_TOKENS[word]
+        elif word == "freeze_bath_energies":
+            freeze = token
         elif word in _FLAGS:
             name, value = _FLAGS[word]
             values[name] = value
         elif word in weight_functions:
             values["weight_function"] = word
+        elif word in REMOVED_OPTIONS:
+            raise ValueError(f"'{token}' on the solver line: {REMOVED_OPTIONS[word]}")
         elif word in _VALUED:
             if i + 1 >= len(tokens):
                 raise ValueError(f"'{token}' on the solver line needs a value")
@@ -305,4 +292,12 @@ def parse_fit_tokens(tokens):
         else:
             unused.append(token)
         i += 1
+    if freeze is not None:
+        # The same as warm_tol 1: hold the previous energies.
+        if values.get("warm_tol", 1.0) < 1:
+            raise ValueError(
+                f"'{freeze}' holds the bath energies, which is warm_tol 1; "
+                f"it contradicts warm_tol {values['warm_tol']:g}"
+            )
+        values["warm_tol"] = 1.0
     return FitOptions(**values), unused

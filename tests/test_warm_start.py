@@ -3,9 +3,10 @@
 import numpy as np
 import pytest
 
+from rspt2spectra import hyb_fit
 from rspt2spectra.bath_optimizer import get_hyb
 from rspt2spectra.block_structure import build_block_structure
-from rspt2spectra.hyb_fit import fit_block, fit_hyb
+from rspt2spectra.hyb_fit import _may_move, _warm_choice, fit_block, fit_hyb
 from rspt2spectra.symmetries import trivial_symmetry
 
 W = np.linspace(-5, 5, 351)
@@ -60,31 +61,60 @@ def test_cold_refit_jumps_basin_across_a_near_tie(previous):
     assert np.max(np.abs(np.sort(eb) - np.sort(previous))) > 0.5
 
 
-def test_warm_refit_stays_in_the_basin_across_a_near_tie(previous):
+def test_warm_refit_holds_the_energies_across_a_near_tie(previous):
     eb, info = _fit(1.002, bath_guess=previous)
-    assert info["status"] == "refined"
-    # Refined in place: the energies relax a little but stay in the previous basin.
-    np.testing.assert_allclose(np.sort(eb), np.sort(previous), atol=1e-3)
-    # What was given up is within the margin.
-    assert info["cost refined"] <= min(info["cost held"], info["cost global"]) / (1 - 0.05)
+    assert info["status"] == "held"
+    # Held: the energies are exactly the previous ones, only the hoppings were re-solved.
+    np.testing.assert_allclose(np.sort(eb), np.sort(previous), atol=1e-12)
+    # Neither alternative won its margin.
+    assert info["cost refined"] >= (1 - 0.05) * info["cost held"]
+    assert info["cost global"] >= (1 - 0.05) * info["cost refined"]
 
 
 def test_a_clearly_better_minimum_replaces_the_warm_fit(previous):
     cold, _ = _fit(1.3)
     eb, info = _fit(1.3, bath_guess=previous)
-    # Left the basin: found by the neighbour search ("switched") or by the global one ("replaced").
-    assert info["status"] in ("switched", "replaced")
-    assert info["cost best other"] < 0.95 * min(info["cost held"], info["cost refined"])
+    assert info["status"] == "replaced"
+    assert info["cost global"] < 0.95 * info["cost refined"]
     np.testing.assert_allclose(np.sort(eb), np.sort(cold), atol=1e-6)
 
 
-@pytest.mark.parametrize(("tol", "s", "status"), [(0.0, 1.002, ("switched", "replaced")), (1.0, 1.3, ("refined",))])
+@pytest.mark.parametrize(("tol", "s", "status"), [(0.0, 1.002, ("refined", "replaced")), (1.0, 1.3, ("held",))])
 def test_the_margin_decides(previous, tol, s, status):
-    # tol=0: the cheapest candidate wins. tol=1: the previous basin is never left.
+    # tol=0: any strictly cheaper candidate wins. tol=1: the previous energies are always held.
     eb, info = _fit(s, bath_guess=previous, warm_accept_tol=tol)
     assert info["status"] in status
     if tol == 1.0:
-        np.testing.assert_allclose(np.sort(eb), np.sort(previous), atol=1e-2)
+        np.testing.assert_allclose(np.sort(eb), np.sort(previous), atol=1e-12)
+
+
+def test_a_margin_of_one_holds_without_the_other_fits(previous, monkeypatch):
+    # warm_tol 1 (the solver line's freeze_bath_energies): held, and neither the refinement nor the
+    # global search runs.
+    def refuse(*args, **kwargs):
+        raise AssertionError("a margin of 1 must not search")
+
+    monkeypatch.setattr(hyb_fit, "get_v_and_eb_varpro_local", refuse)
+    monkeypatch.setattr(hyb_fit, "get_v_and_eb_varpro_basin_hopping", refuse)
+    eb, info = _fit(1.3, bath_guess=previous, warm_accept_tol=1.0)
+    assert info["status"] == "held" and "cost global" not in info
+    np.testing.assert_allclose(np.sort(eb), np.sort(previous), atol=1e-12)
+
+
+def test_the_global_search_of_a_warm_start_is_shorter(previous, monkeypatch):
+    hops = []
+    real = hyb_fit.get_v_and_eb_varpro_basin_hopping
+
+    def counting(*args, **kwargs):
+        hops.append(kwargs.get("niter"))
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(hyb_fit, "get_v_and_eb_varpro_basin_hopping", counting)
+    _fit(1.002)
+    _fit(1.002, bath_guess=previous)
+    _fit(1.002, bath_guess=previous[:1])  # another state count: a cold search
+    assert hops == [hyb_fit.COLD_BASIN_HOPS, hyb_fit.WARM_BASIN_HOPS, hyb_fit.COLD_BASIN_HOPS]
+    assert hyb_fit.WARM_BASIN_HOPS < hyb_fit.COLD_BASIN_HOPS
 
 
 def _shifted_peaks(shift):
@@ -92,10 +122,10 @@ def _shifted_peaks(shift):
     return get_hyb(Z, np.array([-2.0, -1.2, -0.4]) + shift, np.full((3, 1), 0.7))
 
 
-def test_the_bath_follows_a_rigid_shift_of_the_hybridization():
-    # Energies are measured from mu, so a mu step shifts Delta rigidly.  Holding the previous
-    # energies would leave the bath behind (within a wide margin the held cost still qualifies,
-    # so a held-first rule keeps them); the refined candidate moves with the shift.
+@pytest.mark.parametrize(("tol", "status"), [(0.25, ("held",)), (0.0, ("refined", "replaced"))])
+def test_the_energies_follow_the_hybridization_only_past_the_margin(tol, status):
+    # A small rigid shift of Delta: within a wide margin the held energies are kept (the bath
+    # stays put while Delta settles); with no margin the refinement wins and moves with the shift.
     shift = 0.02
     fit_kwargs = dict(gamma=0.0, sym=SYM, comm=None, verbose=False, weight_fun=np.ones_like)
     before, _, _ = fit_block(_shifted_peaks(0.0), W, DELTA, 2, **fit_kwargs)
@@ -106,14 +136,33 @@ def test_the_bath_follows_a_rigid_shift_of_the_hybridization():
         DELTA,
         2,
         bath_guess=before,
-        warm_accept_tol=0.25,
+        warm_accept_tol=tol,
         warm_start_info=info,
         **fit_kwargs,
     )
-    assert info["status"] == "refined"
-    # Held would qualify under this margin: only the order makes the bath move.
-    assert info["cost held"] <= min(info["cost refined"], info["cost global"]) / (1 - 0.25)
-    np.testing.assert_allclose(np.sort(after), np.sort(before) + shift, atol=1e-4)
+    assert info["status"] in status
+    # With no margin the global fit may edge out the refinement by rounding; both sit on the shift.
+    expected = np.sort(before) + (0.0 if info["status"] == "held" else shift)
+    np.testing.assert_allclose(np.sort(after), expected, atol=1e-4)
+
+
+def _candidate(cost):
+    return (np.array([cost]), None, None, cost, cost)
+
+
+@pytest.mark.parametrize(
+    ("held", "refined", "global_", "status"),
+    [
+        (1.00, 0.97, 0.95, "held"),  # neither wins 5 %
+        (1.00, 0.90, 0.88, "refined"),  # refined wins against held; global not against refined
+        (1.00, 0.97, 0.90, "replaced"),  # global wins against refined, though refined lost to held
+        (1.00, 0.90, 0.80, "replaced"),
+    ],
+)
+def test_the_held_first_rule(held, refined, global_, status):
+    got, choice = _warm_choice(_candidate(held), _candidate(refined), _candidate(global_), 0.05)
+    assert got == status
+    assert choice[3] == {"held": held, "refined": refined, "replaced": global_}[status]
 
 
 def test_a_guess_with_another_state_count_only_seeds_the_global_fit(previous):
@@ -140,5 +189,82 @@ def test_fit_hyb_reports_one_outcome_per_inequivalent_block(previous):
         warm_start_info=info,
     )
     assert len(info) == len(bs.inequivalent_blocks) == 1
-    assert info[0]["status"] == "refined"
-    np.testing.assert_allclose(np.sort(ebs[0]), np.sort(previous), atol=1e-3)
+    assert info[0]["status"] == "held"
+    np.testing.assert_allclose(np.sort(ebs[0]), np.sort(previous), atol=1e-12)
+
+
+# --- may the energies move at all: the hybridization's own motion against the refinement's kick -------
+
+
+def _full_fit(s, **kwargs):
+    eb, v, C = fit_block(
+        _three_peaks(s), W, DELTA, 2, gamma=0.0, sym=SYM, comm=None, verbose=False, weight_fun=np.ones_like, **kwargs
+    )
+    return eb, v, C
+
+
+@pytest.fixture(scope="module")
+def previous_fit():
+    return _full_fit(0.998)
+
+
+def _refuse_global(monkeypatch):
+    def refuse(*args, **kwargs):
+        raise AssertionError("the energies may not move: no global search")
+
+    monkeypatch.setattr(hyb_fit, "get_v_and_eb_varpro_basin_hopping", refuse)
+
+
+def test_a_hybridization_that_did_not_move_holds_even_past_the_margin(previous_fit, monkeypatch):
+    # s = 1.3 changes the peaks a lot, but the stored fit *is* this hybridization's held fit: no motion.
+    eb_prev, _, _ = previous_fit
+    held_now = _full_fit(1.3, bath_guess=eb_prev, warm_accept_tol=1.0)
+    _refuse_global(monkeypatch)
+    eb, info = _fit(1.3, bath_guess=eb_prev, previous_model=held_now)
+    assert info["status"] == "held" and info["motion"] < 1e-8 and info["inject"] > 0
+    np.testing.assert_allclose(np.sort(eb), np.sort(eb_prev), atol=1e-12)
+
+
+def test_a_hybridization_that_moved_lets_the_energies_follow(previous_fit):
+    # The stored fit is of s = 0.998; the hybridization is now s = 1.3: it moved by itself.
+    eb_prev, _, _ = previous_fit
+    _, info = _fit(1.3, bath_guess=eb_prev, previous_model=previous_fit)
+    assert info["gate"] == "open" and 3.0 * info["motion"] >= info["inject"]
+    assert info["status"] in ("refined", "replaced")
+
+
+def test_a_closed_gate_holds_whatever_moved(previous_fit, monkeypatch):
+    eb_prev, _, _ = previous_fit
+    _refuse_global(monkeypatch)
+    eb, info = _fit(1.3, bath_guess=eb_prev, previous_model=previous_fit, move_gate=False)
+    assert info["status"] == "held" and info["gate"] == "closed"
+    np.testing.assert_allclose(np.sort(eb), np.sort(eb_prev), atol=1e-12)
+
+
+def test_the_move_rule_is_the_ratio():
+    w = np.linspace(-1, 1, 101)
+    hyb = get_hyb(w + 1j * DELTA, np.array([-0.5, 0.5]), np.full((2, 1), 0.5))
+
+    def fit(e):
+        return (np.full((2, 1, 1), 0.5), np.array(e), np.zeros((1, 1)), 0.0)
+
+    held, refined = fit([-0.5, 0.5]), fit([-0.45, 0.5])
+    # previous == held: no motion, no move.  previous == refined: motion == inject, a move.
+    at_held = (np.array([-0.5, 0.5]), np.full((2, 1, 1), 0.5), np.zeros((1, 1)))
+    at_refined = (np.array([-0.45, 0.5]), np.full((2, 1, 1), 0.5), np.zeros((1, 1)))
+    moves, m = _may_move(w, DELTA, hyb, np.ones_like, held, refined, at_held, True)
+    assert not moves and m["motion"] == 0.0
+    moves, m = _may_move(w, DELTA, hyb, np.ones_like, held, refined, at_refined, True)
+    assert moves and np.isclose(m["motion"], m["inject"])
+    moves, _ = _may_move(w, DELTA, hyb, np.ones_like, held, refined, None, False)
+    assert not moves
+
+
+def test_the_allocation_curve_survives_counts_the_window_cannot_hold():
+    # A window of 0.1 at a separation of 0.02 holds at most 6 poles: the curve must not break past that
+    # (a cold start on a narrow, occupied-only window at eim 0.02 crashed here, NiO Dec 2026).
+    w = np.linspace(-0.1, 0.0, 201)
+    hyb = get_hyb(w + 1j * 0.02, np.array([-0.07, -0.03]), np.full((2, 1), 0.3))
+    curve = hyb_fit.allocation_error_curve(hyb, w, np.ones_like, 0.02, SYM, 12)
+    assert curve.shape == (12,) and np.all(np.isfinite(curve))
+    assert np.all(np.diff(curve) <= 0)

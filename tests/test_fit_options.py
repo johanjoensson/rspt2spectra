@@ -29,7 +29,8 @@ def test_defaults_are_what_a_bare_solver_line_gives():
         (["fit_unocc"], {"fit_unocc": True}),
         (["fit_unocc", "fit_occ"], {"fit_unocc": False}),
         (["cold_fit"], {"warm_start": False}),
-        (["freeze_bath_energies"], {"freeze_bath_energies": True}),
+        (["freeze_bath_energies"], {"warm_tol": 1.0}),
+        (["freeze_bath_energies", "warm_tol", "1"], {"warm_tol": 1.0}),
         (["warm_tol", "0.2"], {"warm_tol": 0.2}),
         (["gamma", "1d-3"], {"gamma": 1e-3}),
         (
@@ -88,6 +89,13 @@ def test_freezing_and_cold_fitting_contradict_each_other():
         parse_fit_tokens(["freeze_bath_energies", "cold_fit"])
     with pytest.raises(ValueError, match="contradict"):
         parse_fit_tokens(["cold_fit", "freeze_bath_energies"])
+    with pytest.raises(ValueError, match="contradict"):
+        parse_fit_tokens(["cold_fit", "warm_tol", "1"])
+
+
+def test_freezing_is_warm_tol_one_and_contradicts_a_smaller_margin():
+    with pytest.raises(ValueError, match=r"warm_tol 0\.15"):
+        parse_fit_tokens(["warm_tol", "0.15", "freeze_bath_energies"])
 
 
 def test_raising_symm_prec_asks_for_truncation():

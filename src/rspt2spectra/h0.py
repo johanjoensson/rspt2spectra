@@ -538,13 +538,6 @@ class BathFit:
     #: how a warm start was decided; ``None`` when a stored fit was used and nothing was fitted.
     warm_start_info: list = None
 
-    @property
-    def memory(self):
-        """Per inequivalent block, the basins the warm start remembers for the next call (or ``None``)."""
-        if self.warm_start_info is None:
-            return None
-        return [info.get("memory") for info in self.warm_start_info]
-
 
 def fit_bath(
     basis,
@@ -555,7 +548,8 @@ def fit_bath(
     *,
     stored_fit=None,
     previous_energies=None,
-    previous_memory=None,
+    previous_models=None,
+    move_gates=None,
     verbose=True,
     comm=None,
 ):
@@ -572,20 +566,21 @@ def fit_bath(
     n_baths : int
         Bath states to fit per impurity orbital.
     options : FitOptions
-        ``gamma``, the weight function, ``fit_unocc``, ``freeze_bath_energies`` and ``warm_tol``
-        are used here.
+        ``gamma``, the weight function, ``fit_unocc`` and ``warm_tol`` are used here.
     stored_fit : tuple of (ebs_star, vs_star, shifts), optional
         A fit stored earlier from the same ``basis.fingerprint`` and block structure.  If given,
         nothing is fitted; the levels are only sorted and flattened.
     previous_energies : list of np.ndarray, optional
-        The previous fit's bath energies per inequivalent block.  With
-        ``options.freeze_bath_energies`` they are held fixed and only the hoppings are re-solved;
-        otherwise the fit refines them locally (staying in their basin) unless a global
-        search beats that by more than ``options.warm_tol``.
-    previous_memory : list of (dict or None), optional
-        The basins the previous fit remembered (:attr:`BathFit.memory`), energies translated like
-        ``previous_energies``.  Every one is refined again, next to the previous energies'
-        neighbours (``options.basin_memory``).
+        The previous fit's bath energies per inequivalent block.  They are held (hoppings
+        re-solved) unless a local refinement or the global search wins by more than
+        ``options.warm_tol``; ``warm_tol 1`` always holds them (see
+        :func:`rspt2spectra.hyb_fit.fit_block`).
+    previous_models : list of (eb, v, C), optional
+        The stored fit ``previous_energies`` came from, per block (see
+        :func:`rspt2spectra.hyb_fit.fit_hyb`): the energies then move only if the hybridization moved
+        enough by itself.
+    move_gates : list of bool, optional
+        Per block, whether the energies may move at all this fit.
     verbose : bool
         Print the fitted levels.
     comm : mpi4py communicator, optional
@@ -616,15 +611,13 @@ def fit_bath(
             comm=comm,
             weight_fun=weight_functions[options.weight_function](options.weight_w0, options.weight),
             ebs_guess=previous_energies,
-            optimize_bath_energies=not (options.freeze_bath_energies and previous_energies is not None),
             warm_accept_tol=options.warm_tol,
             warm_start_info=warm_start_info,
             hyb_weight_rel_tol=options.hyb_tol,
             bath_alloc=options.bath_alloc,
             alloc_tol=options.alloc_tol,
-            memories=previous_memory if previous_energies is not None else None,
-            basin_memory=options.basin_memory,
-            prox=options.bath_prox,
+            previous_models=previous_models,
+            move_gates=move_gates,
         )
     for i in range(len(ebs_star)):
         if len(ebs_star[i]) == 0:
