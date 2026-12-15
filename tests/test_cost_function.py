@@ -702,16 +702,22 @@ def test_varpro_full_gradient_matches_finite_difference():
 class _ThreadComm:
     """Just enough of an MPI communicator for the multi-start search: ``rank``, ``size``, ``allgather``.
 
-    Each "rank" runs in its own thread; ``allgather`` meets the others at a barrier.
+    Each "rank" runs in its own thread; ``allgather`` meets the others at a barrier. A second
+    barrier keeps a fast rank from overwriting its slot in the next ``allgather`` before a slow
+    rank has read this one: ranks that read different values can take different paths and
+    deadlock. The barrier times out, so a broken search fails instead of hanging.
     """
 
     def __init__(self, rank, shared):
         self.rank, self.size, self._shared = rank, shared["size"], shared
 
     def allgather(self, value):
+        barrier = self._shared["barrier"]
         self._shared["values"][self.rank] = value
-        self._shared["barrier"].wait()
-        return list(self._shared["values"])
+        barrier.wait(timeout=60)
+        gathered = list(self._shared["values"])
+        barrier.wait(timeout=60)
+        return gathered
 
 
 def _multistart_problem():

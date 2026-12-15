@@ -1160,7 +1160,7 @@ def _varpro_setup(w, delta, weight_function, max_moment):
 
 
 def _zero_model_cost(hyb, weight_array, W_mn):
-    """The fit objective of `_varpro_cost_and_grad` for the empty model (no poles, no constant).
+    """Return the fit objective of `_varpro_cost_and_grad` for the empty model (no poles, no constant).
 
     Dividing a fit's cost by it gives a relative error that blocks of different weight can be
     compared on.
@@ -1255,7 +1255,7 @@ def _polish_guarded(gap_x, z, hyb, gamma, regularization, weight_array, W_mn, sy
 
 
 def _dead_poles(v):
-    """Indices of the poles whose residue weight is below `DEAD_POLE_REL_TOL` of the largest."""
+    """Return the indices of the poles whose residue weight is below `DEAD_POLE_REL_TOL` of the largest."""
     weight = np.einsum("kij,kij->k", np.conj(v), v).real
     if weight.size == 0 or weight.max() <= 0:
         return np.array([], dtype=int)
